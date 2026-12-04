@@ -376,10 +376,39 @@ fn String PostgresResult.column_name(&self, sz fieldnum) @dynamic
 fn int PostgresResult.column_index(&self, String name) @dynamic
 {
 	// -1 when the result has no column with this name. The names are compared
-	// as PQfnumber compares them, ignoring the case of ASCII letters, but one
-	// by one and as they are: PQfnumber takes a zero-ended copy of the name,
-	// and a read asks for the column of every field.
+	// as PQfnumber compares them: a name that carries a double quote is
+	// quoted, and what stands between its quotes is compared exactly; a name
+	// without quotes is compared ignoring the case of ASCII letters, one by
+	// one and as they are — PQfnumber takes a zero-ended copy of the name,
+	// and a read asks for the column of every field. The leftmost column of
+	// a name wins, in both cases.
 	if (name.len == 0) return -1;
+
+	bool quoted = false;
+	foreach (c : name)
+	{
+		if (c == '"')
+		{
+			quoted = true;
+			break;
+		}
+	}
+	if (quoted)
+	{
+		// The quotes come off: one at each end, if they stand there. What is
+		// between them is the name of the column, letter for letter.
+		sz start = name[0] == '"' ? 1 : 0;
+		sz end = name.len;
+		if (end > start && name[end - 1] == '"') end--;
+		if (start >= end) return -1;
+		String wanted = name[start : end - 1];
+		for (CInt i = 0; i < self.col_count; i++)
+		{
+			if (pq::fname(self.result, i).str_view() == wanted) return (int)i;
+		}
+		return -1;
+	}
+
 	for (CInt i = 0; i < self.col_count; i++)
 	{
 		String column = pq::fname(self.result, i).str_view();

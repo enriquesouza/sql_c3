@@ -81,3 +81,22 @@ extern fn CInt connect_poll(PGconn conn) @cname("PQconnectPoll");
 
 // The descriptor of the socket of `conn`, or -1 while it has none.
 extern fn CInt socket(PGconn conn) @cname("PQsocket");
+
+// Re-establishing a connection without blocking, for connect.c3.
+//
+// The blocking PQreset parks the caller in poll() for as long as the server
+// makes it — behind a full accept queue, for one. A connection is instead
+// reset with reset_start and driven by reset_poll, the same way a connection
+// is made with connect_start_params and connect_poll, with every wait on
+// the socket bounded by the caller.
+
+// Starts to re-establish `conn` on the server without waiting for it. It
+// answers non-zero when the reset was started, and zero when it cannot be:
+// `conn` is not open, or the connection never was to a server. reset_poll
+// drives it from there.
+extern fn CInt reset_start(PGconn conn) @cname("PQresetStart");
+
+// Advances the re-establishing of `conn` by one step, without waiting: it
+// answers what to wait for before it is called again, as one of the
+// ConnectPoll values, or a value that says the connection is made.
+extern fn CInt reset_poll(PGconn conn) @cname("PQresetPoll");

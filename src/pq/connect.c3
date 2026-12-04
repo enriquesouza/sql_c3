@@ -215,6 +215,17 @@ fn PGconn? open_pg_connection(String connection_string)
 // `timeout` passes.
 fn void? drive_connect(PGconn conn, Duration timeout)
 {
+	return drive_polling(conn, timeout, false);
+}
+
+// The one poll loop of the driver, for a connection being made and for one
+// being re-established: it drives `conn` by `connect_poll` or by
+// `reset_poll`, until the connection is made, the server refuses it, or
+// `timeout` passes. What ends the loop is the status of the connection, and
+// not the value of the poll, whose number for "made" changed from libpq 17
+// to libpq 18.
+fn void? drive_polling(PGconn conn, Duration timeout, bool resetting) @private
+{
 	Clock started = time::clock::now();
 
 	// libpq asks for the socket to be written to first. Every step asks it
@@ -232,7 +243,7 @@ fn void? drive_connect(PGconn conn, Duration timeout)
 		}
 		bool writable = status == pq::ConnectPoll.WRITING;
 		if (catch err = wait_for_socket(conn, writable, started, timeout)) return err~;
-		status = pq::connect_poll(conn);
+		status = resetting ? pq::reset_poll(conn) : pq::connect_poll(conn);
 	}
 
 	// A connection that is not OK by now was refused: by the server, at the
@@ -283,4 +294,80 @@ fn void? wait_for_socket(PGconn conn, bool writable, Clock started, Duration tim
 		// in a tight loop until the deadline.
 		thread::sleep(time::MS);
 	}
+}
+
+// ---------------------------------------------------------------------------
+// The revive
+//
+// A connection whose socket died is re-established on the server, within the
+// connect deadline, without giving the caller up to a blocking wait: the
+// same law the connect runs under, applied to the connection that is back.
+// The blocking PQreset parks its caller in poll() for as long as the server
+// makes it — behind a full accept queue, for one — so it is never used.
+// ---------------------------------------------------------------------------
+
+<*
+	Re-establishes `conn` on the server, within `timeout`: `PQresetStart`
+	starts the reset without waiting, and the connection is then driven by
+	`PQresetPoll`, with every wait on the socket bounded by the one deadline,
+	exactly as `open_pg_connection` drives a connect.
+
+	The re-established connection is a new session: it holds no transaction
+	and no prepared statement of the one it replaces. A `PostgresConnection`
+	therefore clears its session marks in `PostgresConnection.revive`, which
+	is the door a caller of the driver wants.
+
+	@param conn : "The connection to re-establish, made by `open_pg_connection`"
+	@param timeout : "How long the re-establishing may take"
+	@return? sql::CONNECTION_FAILURE : "The connection cannot be reset, or the server refused it; `last_connect_error` says which"
+	@return? CONNECT_TIMED_OUT : "The server did not answer within `timeout`"
+*>
+fn void? revive_pg_connection(PGconn conn, Duration timeout)
+{
+	// A connection that is not open, or never was to a server, cannot be
+	// reset: libpq says so at once.
+	if (pq::reset_start(conn) == 0)
+	{
+		note_failure("libpq could not start the reset of the connection");
+		return sql::CONNECTION_FAILURE~;
+	}
+	return drive_polling(conn, timeout, true);
+}
+
+<*
+	Re-establishes this connection on the server, within the connect deadline
+	of the settings, and clears the session it had: the transaction it held
+	open is forgotten, and every statement of the registry is prepared again
+	when it is next run on the new session.
+
+	This is the active answer to a dead socket, next to the passive one of
+	`is_dead`: a checkout that finds the connection dead calls this, and
+	keeps the connection when the server answers, instead of paying a whole
+	new connect. When it fails, the connection is worse than it was: its
+	`last_error` carries the message of libpq, and the caller closes it.
+
+	@return? sql::CONNECTION_FAILURE : "The connection cannot be reset, or the server refused it; `last_error` says which"
+	@return? CONNECT_TIMED_OUT : "The server did not answer within the connect deadline of the settings"
+*>
+fn void? PostgresConnection.revive(&self)
+{
+	return self.revive_within(settings.connect_timeout);
+}
+
+// Same as `revive`, with the deadline of the caller.
+fn void? PostgresConnection.revive_within(&self, Duration timeout)
+{
+	if (catch err = revive_pg_connection(self.conn, timeout))
+	{
+		// The reset failed: nothing of the old session holds any more, and
+		// the message of libpq goes on the connection, like the error of a
+		// failed command. The marks are cleared either way: they belong to a
+		// session that is gone.
+		self.set_last_error(null);
+		self.reset_session();
+		return err~;
+	}
+
+	// A new session: nothing of the old one holds, so its marks go.
+	self.reset_session();
 }
