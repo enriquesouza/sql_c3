@@ -45,6 +45,71 @@ fn bool is_decimal_integer(String text)
 	return true;
 }
 
+// The bounds of a long, spelled out: the compiler answers no long.max and
+// no long.min to ask of the type.
+const long LONG_MAX_VALUE = 9223372036854775807;
+const long LONG_MIN_VALUE = -9223372036854775807 - 1;
+
+<*
+	Reads the long that `text` starts with, with the semantics of `strtoll`:
+	an optional sign, and then leading digits only — the first character that
+	is no digit ends the read. It is locale-free, and a value that does not
+	fit a long is clamped to its bounds instead of refused.
+
+	`*parsed` says whether there was a number to read at all: an empty text,
+	a lone sign, or a text that starts with anything else, reads as zero with
+	`*parsed` left false. This is the piece of the unwrap-or-default policy
+	(the lenient doors, `parse_array_lenient` and `@scan_field_or_default`)
+	that reads a number of a column whose text may say more than a number.
+
+	@param text : "The text to read from"
+	@param parsed : "Set when the text starts with a signed run of digits"
+	@return "The value of the leading digits, clamped to the bounds of long, or zero when nothing was read"
+*>
+fn long to_long_saturating(String text, bool* parsed)
+{
+	*parsed = false;
+	sz i = 0;
+	bool negative = false;
+	if (i < text.len && (text[i] == '-' || text[i] == '+'))
+	{
+		negative = text[i] == '-';
+		i++;
+	}
+	if (i >= text.len || text[i] < '0' || text[i] > '9') return 0;
+
+	// The greatest magnitude the sign allows: the greatest long for a
+	// positive number, and one more for a negative one, whose smallest
+	// value, minus long.min, no positive long holds. Held as an ulong.
+	ulong bound = negative ? (ulong)LONG_MAX_VALUE + 1 : (ulong)LONG_MAX_VALUE;
+	ulong cutoff = bound / 10;
+	int cutlim = (int)(bound % 10);
+
+	// Accumulated as an ulong, so that the magnitude of the smallest long
+	// fits. A value past the bound stops growing: the read saturates, like
+	// `strtoll` clamps at LONG_MAX and LONG_MIN.
+	ulong value = 0;
+	while (i < text.len && text[i] >= '0' && text[i] <= '9')
+	{
+		ulong digit = (ulong)(text[i] - '0');
+		if (value > cutoff || (value == cutoff && digit > (ulong)cutlim))
+		{
+			value = bound;
+		}
+		else
+		{
+			value = value * 10 + digit;
+		}
+		i++;
+		*parsed = true;
+	}
+
+	if (!negative) return (long)value;
+	// The one value past the positive bounds is the smallest long itself.
+	if (value > (ulong)LONG_MAX_VALUE) return LONG_MIN_VALUE;
+	return -(long)value;
+}
+
 // The days of a month of the Gregorian calendar, which is the one PostgreSQL,
 // MySQL and SQLite count their dates in.
 fn int days_in_month(int year, int month)
@@ -322,6 +387,51 @@ fn Ar[]? parse_array(String raw) <Ar>
 *>
 fn Ar[]? parse_array_in(Allocator allocator, String raw) <Ar>
 {
+	return parse_array_policy_in(allocator, raw, false);
+}
+
+<*
+	Parses the text of a PostgreSQL array the lenient way: as `parse_array`
+	does, except that an element that is the bare word NULL is read as the
+	empty value of the element type — an empty string for `String` and
+	`ZString`, zero for a number, false for a bool — instead of being refused
+	with PARSE_ERROR.
+
+	This is the unwrap-or-default policy, for a caller whose contract answers
+	the empty value where the strict policy refuses. Everything else of the
+	parser is the same: quoted commas and escapes are resolved, the text is
+	walked within bounds, an array of more than one dimension is still
+	refused, and nothing is allocated before the whole text is known to be an
+	array of `Ar`.
+
+	@param raw : "The text of the column"
+	@return "The elements of the array, on the heap"
+	@return? PARSE_ERROR : "The text is not a one-dimensional array of Ar"
+*>
+fn Ar[]? parse_array_lenient(String raw) <Ar>
+{
+	return parse_array_lenient_in(mem, raw);
+}
+
+<*
+	Same as `parse_array_lenient`, with the array and the strings of its
+	elements taken from `allocator`.
+
+	@param allocator : "The allocator the array and its strings are taken from"
+	@param raw : "The text of the column"
+	@return "The elements of the array"
+	@return? PARSE_ERROR : "The text is not a one-dimensional array of Ar"
+*>
+fn Ar[]? parse_array_lenient_in(Allocator allocator, String raw) <Ar>
+{
+	return parse_array_policy_in(allocator, raw, true);
+}
+
+// The one walk both policies run: the checks and the reads of the elements
+// are the same, and the bare word NULL is the only place where they part.
+// The strict policy refuses it, the lenient one reads it as the empty value.
+fn Ar[]? parse_array_policy_in(Allocator allocator, String raw, bool lenient) <Ar>
+{
 	if (raw.len < 2 || raw[0] != '{' || raw[raw.len - 1] != '}') return PARSE_ERROR~;
 	String body = raw[1 : raw.len - 2];
 	Ar[] empty = {};
@@ -332,7 +442,7 @@ fn Ar[]? parse_array_in(Allocator allocator, String raw) <Ar>
 	sz i = 0;
 	while (true)
 	{
-		i = check_array_element(allocator, body, i)!;
+		i = check_array_element(allocator, body, i, lenient)!;
 		count++;
 		i = skip_blanks(body, i);
 		if (i >= body.len) break;
@@ -348,7 +458,7 @@ fn Ar[]? parse_array_in(Allocator allocator, String raw) <Ar>
 	i = 0;
 	for (sz k = 0; k < count; k++)
 	{
-		sz? end = read_array_element(allocator, body, i, &out[k]);
+		sz? end = read_array_element(allocator, body, i, &out[k], lenient);
 		if (catch err = end)
 		{
 			release_array(allocator, out, k);
@@ -368,9 +478,12 @@ fn Ar[]? parse_array_in(Allocator allocator, String raw) <Ar>
 // `decode`, which may keep something of its own. For these, the value is
 // read by the second pass alone, which releases what it read if one fails.
 //
+// A bare NULL element is refused, unless `lenient` says it reads as the
+// empty value of the element type.
+//
 // @return "The position right after the element"
-// @return? PARSE_ERROR : "The element is not an `Ar`, or is NULL"
-fn sz? check_array_element(Allocator allocator, String s, sz at) <Ar>
+// @return? PARSE_ERROR : "The element is not an `Ar`, or is NULL and the policy is strict"
+fn sz? check_array_element(Allocator allocator, String s, sz at, bool lenient) <Ar>
 {
 	sz start;
 	bool quoted;
@@ -378,7 +491,11 @@ fn sz? check_array_element(Allocator allocator, String s, sz at) <Ar>
 	if (quoted) return end;
 
 	String element = s[start : end - start];
-	if (element == "NULL") return PARSE_ERROR~;
+	if (element == "NULL")
+	{
+		if (!lenient) return PARSE_ERROR~;
+		return end;
+	}
 	$if Ar != String &&& Ar != ZString &&& !has_decode(Ar):
 		Ar value = {};
 		convert_element(allocator, &value, element)!;
@@ -388,11 +505,13 @@ fn sz? check_array_element(Allocator allocator, String s, sz at) <Ar>
 
 // Reads the element that starts at `at` into `*out`: the text of an element
 // between quotes, without its escapes, or the value of the text of one without.
-// What it keeps is taken from `allocator`.
+// What it keeps is taken from `allocator`. A bare NULL element reads as the
+// empty value of the element type when `lenient` says so, and is refused
+// otherwise.
 //
 // @return "The position right after the element"
-// @return? PARSE_ERROR : "The element is not an `Ar`"
-fn sz? read_array_element(Allocator allocator, String s, sz at, Ar* out) <Ar>
+// @return? PARSE_ERROR : "The element is not an `Ar`, or is NULL and the policy is strict"
+fn sz? read_array_element(Allocator allocator, String s, sz at, Ar* out, bool lenient) <Ar>
 {
 	sz start;
 	bool quoted;
@@ -400,6 +519,14 @@ fn sz? read_array_element(Allocator allocator, String s, sz at, Ar* out) <Ar>
 	String element = s[start : end - start];
 	if (!quoted)
 	{
+		// The bare word NULL, read as the empty value of the element type:
+		// an empty string that owns nothing, a zero, a false.
+		if (element == "NULL")
+		{
+			if (!lenient) return PARSE_ERROR~;
+			*out = (Ar){};
+			return end;
+		}
 		$if Ar == String:
 			*out = element.copy(allocator);
 		$else

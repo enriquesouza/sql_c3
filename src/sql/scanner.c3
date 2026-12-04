@@ -306,6 +306,40 @@ fn void? convert_value_in(Allocator allocator, String raw, bool is_null, any des
 }
 
 <*
+	Scans a column of the current row into `*dest`, the way `scan_field`
+	does, and answers the empty value where `scan_field` refuses the read: no
+	row yet, past the last one, or a column the result does not have, reads
+	as the zero value of the destination type. A NULL column already reads as
+	the zero value through `scan_field`, and a text that is not a value of
+	the type still answers PARSE_ERROR: this door unbends the *absent*
+	answer, not a malformed one.
+
+	It is the unwrap-or-default policy of the lenient reader, for a caller
+	whose contract answers an empty value where the strict doors refuse —
+	with `parse_array_lenient` for array columns, and `to_long_saturating`
+	for the number of a text that says more than a number. A call that wants
+	the refusal stays with `scan_field`.
+
+	    res.@scan_field_or_default(0, &count);
+
+	@param fieldnum : "The zero-based position of the column"
+	@return? PARSE_ERROR : "The text of the column is not a value of the destination type"
+	@return? UNSUPPORTED_SCAN_TYPE : "The destination type is not supported"
+*>
+macro void? Result.@scan_field_or_default(&self, sz fieldnum, #dest)
+{
+	var $Type = $Typeof(#dest)::inner;
+	if (catch err = self.scan_field(fieldnum, any_make(#dest, $Type::typeid)))
+	{
+		// A read the result cannot make — there is no current row, or no such
+		// column — answers the empty value instead of ILLEGAL_COLUMN_ACCESS.
+		// Any other fault is about the value, and is passed on.
+		if (err != ILLEGAL_COLUMN_ACCESS) return err~;
+		mem::clear(#dest, $Type::size);
+	}
+}
+
+<*
 	Fills the fields of `value` from the current row of the result, as
 	`scan_row` does: each field is matched to the column with the same name,
 	or to the column named by `@SqlName("...")`, a struct inside is entered,
