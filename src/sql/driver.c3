@@ -1,37 +1,61 @@
 module sql;
 
-import std::io;
 import std::collections::map;
+import std::collections::list;
 
-map::HashMap(<String, Driver>) registry @private;
+alias DriverRegistry = HashMap{String, Driver};
+
+DriverRegistry* registry @private;
+
+// Same drivers as `registry`, in registration order. The map has no iteration,
+// and this list is what `deallocate_drivers` walks at shutdown.
+List{Driver} registered @private;
 
 <*
 	Called from the driver implementation to be registered under `driver_id`.
-	@param [in] driver_id `The id of the driver it wants to use`
-	@param [in] driver `The driver object, must conform to the "Driver" interface`
+	@param driver_id : "The id of the driver it wants to use"
+	@param driver : "The driver object; it must conform to the Driver interface"
 *>
 fn void register_driver(String driver_id, Driver driver)
 {
+	if (registry == null)
+	{
+		registry = mem::new(DriverRegistry);
+		registry.init(mem);
+		registered.init(mem);
+	}
 	registry.set(driver_id, driver);
+	registered.push(driver);
 }
 
-fn void deallocate_drivers() @finalizer @private {
-	registry.@each(; String driver_id, Driver driver)
+fn void deallocate_drivers() @finalizer @private
+{
+	if (registry == null) return;
+	foreach (driver : registered)
 	{
 		driver.free();
-	};
+	}
+	registered.free();
+	registry.free();
+	mem::free(registry);
+	registry = null;
 }
 
 <*
-	opens a connection to a database.
-	@param [in] driver_id `The id of the driver to use, i.e. "postgres", "mysql", "sqlite"`
-	@param [in] connection_string `The connection string as a URL`
+	Opens a connection to a database.
+	@param driver_id : "The id of the driver to use: postgres, mysql or sqlite"
+	@param connection_string : "The connection string as a URL"
+	@return "The open connection"
+	@return? UNKNOWN_DRIVER : "No driver is registered under `driver_id`"
+	@return? CONNECTION_FAILURE : "The driver could not connect"
 *>
-fn Connection! open(String driver_id, String connection_string)
+fn Connection? open(String driver_id, String connection_string)
 {
-	Driver! driver = registry.get(driver_id);
-	if (catch driver) {
-		return Error.UNKNOWN_DRIVER?;
+	if (registry == null) return UNKNOWN_DRIVER~;
+	Driver? driver = registry.get(driver_id);
+	if (catch err = driver)
+	{
+		return UNKNOWN_DRIVER~;
 	}
 	return driver.open(connection_string);
 }

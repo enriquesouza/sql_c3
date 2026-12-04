@@ -1,139 +1,331 @@
 module sql;
 
-import std::io;
+import std::time;
+import std::time::datetime;
 
-macro @set_null_value(dest, #value, is_null) @private
+// ---------------------------------------------------------------------------
+// Column mapping tags, read by `@scan_struct` and `scan_row`
+// ---------------------------------------------------------------------------
+
+// Maps a struct field to a column with a different name:
+//     String group @SqlName("grp");
+attrmacro @SqlName(value) = @tag("sql_name", value);
+
+// Leaves a struct field untouched when scanning:
+//     String secret @SqlOmit;
+attrmacro @SqlOmit = @tag("sql_omit", true);
+
+// ---------------------------------------------------------------------------
+// Binding parameters
+// ---------------------------------------------------------------------------
+
+<*
+	Tells whether a parameter was passed as a null pointer. That is how a SQL
+	NULL parameter is given to `query` and `exec`.
+
+	An argument of a parameter is passed by reference, so the `any` points at
+	the variable or at the temporary copy that holds it. For a pointer argument,
+	the NULL is in what the `any` points to, and not in the `any` itself.
+*>
+fn bool param_is_null(any value)
 {
-	if (is_null) {
-		*dest = null;
-	} else {
-		**dest = #value;
+	if (value.type.kind != TypeKind.POINTER) return false;
+	return *(void**)value.ptr == null;
+}
+
+// ---------------------------------------------------------------------------
+// Scanning into `any` destinations
+// ---------------------------------------------------------------------------
+
+<*
+	Writes `value` through `dest`, which must point at a `Ty` or at a `Ty*`.
+
+	- A `Ty` receives the value, or its zero value when the column is NULL.
+	- A `Ty*` is set to null when the column is NULL. Otherwise it receives the
+	  value, allocating the pointee from `allocator` if the pointer was null.
+
+	A destination that already holds a value is written over: what it held is
+	not released, and a value on the heap — a string, an array — is leaked. A
+	fresh destination, or one whose value was released with `@free_scanned`,
+	is what a scan wants.
+
+	@return? TYPE_MISMATCH : "dest points at neither a Ty nor a Ty pointer"
+*>
+fn void? store(Allocator allocator, Ty value, bool is_null, any dest) <Ty>
+{
+	if (dest.type == Ty*::typeid)
+	{
+		Ty** slot = dest.ptr;
+		if (is_null)
+		{
+			*slot = null;
+		}
+		else
+		{
+			if (*slot == null) *slot = alloc::new(allocator, Ty);
+			**slot = value;
+		}
+		return;
+	}
+	if (dest.type != Ty::typeid) return TYPE_MISMATCH~;
+
+	Ty* slot = dest.ptr;
+	if (is_null)
+	{
+		*slot = (Ty){};
+	}
+	else
+	{
+		*slot = value;
 	}
 }
 
-fn void! scan_with_function(Scannable arg, ZString builder, bool is_null) @inline @private
+// Parses `raw` as the integer type `Num` before storing it. Nothing is parsed
+// when the column is NULL, since there is no text to parse.
+fn void? convert_number(Allocator allocator, String raw, bool is_null, any dest) <Num>
 {
-	if (&arg.decode)
+	if (is_null)
 	{
-		if (is_null) return;
-		arg.decode(builder)!;
+		Num zero = {};
+		store{Num}(allocator, zero, true, dest)!;
+		return;
+	}
+	if (!is_decimal_integer(raw)) return PARSE_ERROR~;
+	store{Num}(allocator, string::to_integer{Num}(raw) ?? PARSE_ERROR~!, false, dest)!;
+}
+
+// Same as `convert_number`, for `float` and `double`.
+fn void? convert_float(Allocator allocator, String raw, bool is_null, any dest) <Flt>
+{
+	if (is_null)
+	{
+		Flt zero = {};
+		store{Flt}(allocator, zero, true, dest)!;
+		return;
+	}
+	$if Flt == double:
+		store{double}(allocator, raw.to_double() ?? PARSE_ERROR~!, false, dest)!;
+	$else
+		store{float}(allocator, raw.to_float() ?? PARSE_ERROR~!, false, dest)!;
+	$endif
+}
+
+// Parses `raw` as a date or a timestamp of the type `Ts`, which is `DateTime`
+// or `TzDateTime`, before storing it.
+fn void? convert_timestamp(Allocator allocator, String raw, bool is_null, any dest) <Ts>
+{
+	if (is_null)
+	{
+		Ts zero = {};
+		store{Ts}(allocator, zero, true, dest)!;
 		return;
 	}
 
-	return Error.UNSUPPORTED_SCAN_TYPE?;
+	bool has_tz = false;
+	int tz = 0;
+	DateTime wall = parse_timestamp(raw, &has_tz, &tz)!;
+	$if Ts == TzDateTime:
+		store{TzDateTime}(allocator, wall.with_gmt_offset(tz), false, dest)!;
+	$else
+		store{DateTime}(allocator, wall, false, dest)!;
+	$endif
 }
 
-macro void! @convert_builder_value(builder, dest, is_null)
+// Parses `raw` as a PostgreSQL array of the element type `Ar`, which is
+// `long`, `int`, `double`, `bool` or `String`, before storing the array, which
+// is taken from `allocator` with its strings.
+fn void? convert_array(Allocator allocator, String raw, bool is_null, any dest) <Ar>
 {
-	switch (dest) {
-		case String:
-			*dest = builder.str_view();
-			return;
-		case String*:
-			@set_null_value(dest, builder.str_view(), is_null);
-			return;
-		case ZString:
-			*dest = builder.zstr_view();
-			return;
-		case ZString*:
-			@set_null_value(dest, builder.zstr_view(), is_null);
-			return;
-	}
-
-	// Still here, if the string is empty, set it to 0 to make it convertiable
-	if (builder.len() == 0)
+	if (is_null)
 	{
-		builder.append_char('0');
+		Ar[] empty = {};
+		store{Ar[]}(allocator, empty, true, dest)!;
+		return;
 	}
-
-	switch (dest) {
-		case bool:
-			*dest = (builder.str_view() == "1" || builder.str_view() == "t") ? true : false;
-		case bool*:
-			@set_null_value(dest, (builder.str_view() == "1" || builder.str_view() == "t") ? true : false, is_null);
-		case int:
-			*dest = builder.str_view().to_int()!;
-		case int*:
-			@set_null_value(dest, builder.str_view().to_int()!, is_null);
-		case int128:
-			*dest = builder.str_view().to_int128()!;
-		case int128*:
-			@set_null_value(dest, builder.str_view().to_int128()!, is_null);
-		case long:
-			*dest = builder.str_view().to_long()!;
-		case long*:
-			@set_null_value(dest, builder.str_view().to_long()!, is_null);
-		case short:
-			*dest = builder.str_view().to_short()!;
-		case short*:
-			@set_null_value(dest, builder.str_view().to_short()!, is_null);
-		case ichar:
-			*dest = builder.str_view().to_ichar()!;
-		case ichar*:
-			@set_null_value(dest, builder.str_view().to_ichar()!, is_null);
-		case uint128:
-			*dest = builder.str_view().to_uint128()!;
-		case uint128*:
-			@set_null_value(dest, builder.str_view().to_uint128()!, is_null);
-		case ulong:
-			*dest = builder.str_view().to_ulong()!;
-		case ulong*:
-			@set_null_value(dest, builder.str_view().to_ulong()!, is_null);
-		case uint:
-			*dest = builder.str_view().to_uint()!;
-		case uint*:
-			@set_null_value(dest, builder.str_view().to_uint()!, is_null);
-		case ushort:
-			*dest = builder.str_view().to_ushort()!;
-		case ushort*:
-			@set_null_value(dest, builder.str_view().to_ushort()!, is_null);
-		case char:
-			*dest = builder.str_view().to_uchar()!;
-		case char*:
-			@set_null_value(dest, builder.str_view().to_uchar()!, is_null);
-		case double:
-			*dest = builder.str_view().to_double()!;
-		case double*:
-			@set_null_value(dest, builder.str_view().to_double()!, is_null);
-		case float:
-			*dest = builder.str_view().to_float()!;
-		case float*:
-			@set_null_value(dest, builder.str_view().to_float()!, is_null);
-		default:
-			scan_with_function((Scannable)dest, builder.zstr_view(), is_null)!;
-	}
+	Ar[] parsed = parse_array_in{Ar}(allocator, raw)!;
+	store{Ar[]}(allocator, parsed, false, dest)!;
 }
 
-def @SqlName(value) = {
-    @tag("sql_name", value)
-};
-
-def @SqlOmit = {
-    @tag("sql_omit", true)
-};
-
-macro Result.@scan_struct(&self, &value)
+// True when `t` is `Ty` itself, or a pointer to `Ty`, and no other type.
+fn bool is_exact(typeid t) <Ty>
 {
-	var $Type = $typeof(*value);
-	var col_num = self.num_columns();
-    // io::printfn("type is: %s", $Type.nameof);
-	// io::printfn("cols: %d", col_num);
-	for (usz i = 0; i < col_num; i++)
-	{
-		$foreach ($idx, $field : $Type.membersof)
-//			io::printfn("-> field: %s", $field.nameof);
-			var $col_name = $field.nameof;
+	return t == Ty::typeid || t == Ty*::typeid;
+}
 
-			$if $field.has_tagof("sql_name"):
-				$col_name = $field.tagof("sql_name");
-//				io::printfn("   sql name is: %s", $field.tagof("sql_name"));
-			$else
-			$endif
-			$if $field.has_tagof("sql_omit"):
-//				io::printfn("   sql omit: %s", $field.tagof("sql_omit"));
-			$else
-				self.scan_field($idx, &$field.get(*value))!;
-			$endif
-		$endforeach
+<*
+	Converts the text of one column into the value that `dest` points to.
+
+	Supported destinations, each either by value or by pointer: `String`,
+	`ZString`, `bool`, the integer types, the float types, `DateTime`,
+	`TzDateTime`, and the slices `long[]`, `int[]`, `double[]`, `bool[]` and
+	`String[]`. A destination of any other type, and a pointer to one, has to
+	implement the `Scannable` interface.
+
+	The type of the destination is matched exactly. A struct or a typedef that
+	has one of the types above as an inline member is another type, and has
+	to implement `Scannable` itself: `TzDateTime`, for one, has an inline
+	`DateTime`, and is read by its own rule.
+
+	A NULL column sets a pointer to null, and a value to the zero value of
+	its type. `decode` is not called for a NULL column.
+
+	Strings are copied to the heap, so they remain valid after the result is
+	closed. The caller owns them and releases them with `mem::free` on the
+	`ptr` of the `String`, or on the `ZString` itself. The elements of an
+	array of strings are owned the same way.
+
+	@param raw : "The text of the column, empty when the column is NULL"
+	@param is_null : "Whether the column is NULL"
+	@param dest : "Pointer to the variable that receives the value"
+	@return? UNSUPPORTED_SCAN_TYPE : "The destination type is not supported"
+	@return? PARSE_ERROR : "The text of the column is not a value of the destination type"
+*>
+fn void? convert_value(String raw, bool is_null, any dest)
+{
+	convert_value_in(mem, raw, is_null, dest)!;
+}
+
+<*
+	Same as `convert_value`, with every copy taken from `allocator`: the
+	strings, the pointees of pointers, the arrays and their strings. What the
+	`decode` of a custom type keeps is not among them: it is taken from
+	whichever allocator that `decode` uses, and released by its own type.
+
+	An arena answers a row this way in one piece, released at once. When the
+	allocator is not `mem`, nothing of the value is released with
+	`mem::free`, nor with `@free_scanned`: it is the allocator's to release.
+
+	@param allocator : "The allocator the copies are taken from"
+	@param raw : "The text of the column, empty when the column is NULL"
+	@param is_null : "Whether the column is NULL"
+	@param dest : "Pointer to the variable that receives the value"
+	@return? UNSUPPORTED_SCAN_TYPE : "The destination type is not supported"
+	@return? PARSE_ERROR : "The text of the column is not a value of the destination type"
+*>
+fn void? convert_value_in(Allocator allocator, String raw, bool is_null, any dest)
+{
+	typeid t = dest.type;
+
+	// The types are matched one by one, and not with a `switch` on the
+	// typeid: a case of such a switch also matches every type that has the
+	// type of the case as an inline member, and `TzDateTime` would then be
+	// read as the `DateTime` it inlines.
+	if (is_exact{String}(t))
+	{
+		if (is_null)
+		{
+			String empty = {};
+			store{String}(allocator, empty, true, dest)!;
+		}
+		else
+		{
+			store{String}(allocator, raw.copy(allocator), false, dest)!;
+		}
+		return;
 	}
+
+	if (is_exact{ZString}(t))
+	{
+		if (is_null)
+		{
+			ZString empty = null;
+			store{ZString}(allocator, empty, true, dest)!;
+		}
+		else
+		{
+			store{ZString}(allocator, raw.zstr_copy(allocator), false, dest)!;
+		}
+		return;
+	}
+
+	if (is_exact{bool}(t))
+	{
+		store{bool}(allocator, raw == "1" || raw == "t" || raw == "true", is_null, dest)!;
+		return;
+	}
+
+	if (is_exact{char}(t))    { convert_number{char}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{ichar}(t))   { convert_number{ichar}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{short}(t))   { convert_number{short}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{ushort}(t))  { convert_number{ushort}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{int}(t))     { convert_number{int}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{uint}(t))    { convert_number{uint}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{long}(t))    { convert_number{long}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{ulong}(t))   { convert_number{ulong}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{int128}(t))  { convert_number{int128}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{uint128}(t)) { convert_number{uint128}(allocator, raw, is_null, dest)!; return; }
+
+	if (is_exact{double}(t))     { convert_float{double}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{float}(t))      { convert_float{float}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{DateTime}(t))   { convert_timestamp{DateTime}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{TzDateTime}(t)) { convert_timestamp{TzDateTime}(allocator, raw, is_null, dest)!; return; }
+
+	if (is_exact{long[]}(t))   { convert_array{long}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{int[]}(t))    { convert_array{int}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{double[]}(t)) { convert_array{double}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{bool[]}(t))   { convert_array{bool}(allocator, raw, is_null, dest)!; return; }
+	if (is_exact{String[]}(t)) { convert_array{String}(allocator, raw, is_null, dest)!; return; }
+
+	// A user-defined type: it has to provide a `decode` method. A pointer to
+	// one receives a value like a pointer to any other type does.
+	bool is_pointer = t.kind == TypeKind.POINTER;
+	any pointee = dest;
+	if (is_pointer)
+	{
+		// The type of what the pointer points at, which is the type that has
+		// to provide the method.
+		pointee = any_make(null, t.inner);
+	}
+
+	// The method is checked before the NULL case, so that scanning into a type
+	// without `decode` fails even when the column is NULL.
+	Scannable scannable = (Scannable)pointee;
+	if (!&scannable.decode) return UNSUPPORTED_SCAN_TYPE~;
+
+	if (is_null)
+	{
+		if (is_pointer)
+		{
+			void** slot = dest.ptr;
+			*slot = null;
+		}
+		return;
+	}
+
+	if (is_pointer)
+	{
+		// A null pointer receives a new, zeroed value; a pointer to a value
+		// has it filled in.
+		void** slot = dest.ptr;
+		if (*slot == null) *slot = alloc::calloc(allocator, t.inner.size);
+		scannable = (Scannable)any_make(*slot, t.inner);
+	}
+	ZString copy = raw.zstr_copy(allocator);
+	defer alloc::free(allocator, copy);
+	scannable.decode(copy)!;
+}
+
+<*
+	Fills the fields of `value` from the current row of the result, as
+	`scan_row` does: each field is matched to the column with the same name,
+	or to the column named by `@SqlName("...")`, a struct inside is entered,
+	an array of any readable element type is read, and a field tagged
+	`@SqlOmit`, a field of a type that cannot be scanned, and a field without
+	a column in the result are left untouched. The order of the columns in
+	the result does not matter.
+
+	A field of a type that cannot be scanned is not an error: a struct may
+	hold the result of a join, or the parameters of a search, next to its
+	columns. `unread_columns` lists the columns that no field reads.
+
+	@return? UNSUPPORTED_SCAN_TYPE, PARSE_ERROR : "A field could not be scanned from its column"
+*>
+macro void? Result.@scan_struct(&self, #value)
+{
+	var $Type = $Typeof(#value);
+	$if $Type::kind == TypeKind.POINTER:
+		scan_row{$Type::inner}(*self, #value)!;
+	$else
+		scan_row{$Type}(*self, &#value)!;
+	$endif
 }

@@ -1,0 +1,31 @@
+{
+  // O mesmo projeto, com os tres drivers, para compilar e testar com o MySQL.
+  // Precisa da biblioteca C do MySQL client e de um servidor para os testes.
+  //
+  //     c3c vendor-fetch mysql8      (na raiz do projeto)
+  //     cd with-mysql && c3c test
+  "langrev": "1",
+  "warnings": [ "no-unused" ],
+  "dependency-search-paths": [ "../lib" ],
+  "dependencies": [ "pq", "mysql8", "sqlite3" ],
+  // Liga o driver MySQL e os testes dele, que ficam de fora do projeto padrao.
+  "features": [ "MYSQL" ],
+  "authors": [ "Louis Brauer <louis@brauer.family>" ],
+  "version": "0.3.0",
+  "sources": [ "../src/**" ],
+  "test-sources": [ "../test/**" ],
+  "linked-libraries": [],
+  "linker-search-paths": [
+    "/opt/homebrew/opt/libpq/lib",
+    "/opt/homebrew/opt/mysql-client/lib",
+    "/opt/homebrew/opt/sqlite/lib"
+  ],
+  "output": "build",
+  "targets": {
+    "sql_c3": {
+      "type": "static-lib"
+    }
+  },
+  "cpu": "generic",
+  "opt": "O0"
+}

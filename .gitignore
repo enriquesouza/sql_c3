@@ -3,5 +3,6 @@ build
 pg.h
 *.h
 .DS_Store
-test.sqlite
+*.sqlite
+obj/
 .idea

@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Two jobs. "test" compiles the library and runs its tests against a
+# PostgreSQL server and against SQLite, which is embedded. "package" builds
+# the sql_c3.c3l that another project uses as a dependency.
+#
+# The MySQL driver is left out of both. Its tests need a MySQL server, and
+# they have not been run against this version of the driver yet.
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+          # The tests connect without a password, to postgres://postgres@localhost/postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      C3_VERSION: v0.8.6
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install the C libraries of the PostgreSQL and SQLite drivers
+        run: sudo apt-get update && sudo apt-get install --yes libpq-dev libsqlite3-dev
+
+      - name: Install the C3 compiler
+        run: |
+          curl --fail --silent --show-error --location \
+            --output c3.tar.gz \
+            "https://github.com/c3lang/c3c/releases/download/${C3_VERSION}/c3-linux-static.tar.gz"
+          mkdir --parents "$HOME/c3"
+          tar --extract --gzip --file c3.tar.gz --directory "$HOME/c3" --strip-components=1
+          echo "$HOME/c3" >> "$GITHUB_PATH"
+
+      - name: Fetch the database bindings
+        run: c3c vendor-fetch pq sqlite3
+
+      - name: Build
+        run: c3c build
+
+      - name: Test
+        run: c3c test -D MEMCHECK
+
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    env:
+      C3_VERSION: v0.8.6
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install the C3 compiler
+        run: |
+          curl --fail --silent --show-error --location \
+            --output c3.tar.gz \
+            "https://github.com/c3lang/c3c/releases/download/${C3_VERSION}/c3-linux-static.tar.gz"
+          mkdir --parents "$HOME/c3"
+          tar --extract --gzip --file c3.tar.gz --directory "$HOME/c3" --strip-components=1
+          echo "$HOME/c3" >> "$GITHUB_PATH"
+
+      - name: Fetch the database bindings
+        run: c3c vendor-fetch pq sqlite3
+
+      - name: Build the source library
+        run: c3c build
+
+      - name: Upload sql_c3.c3l
+        uses: actions/upload-artifact@v4
+        with:
+          name: sql_c3.c3l
+          path: build/sql_c3.c3l
+          retention-days: 14

@@ -1,24 +1,34 @@
 {
+  // Compilado e testado com c3c 0.8.x.
   "langrev": "1",
-  "warnings":  [ "no-unused" ],
-  "dependency-search-paths":  [ "lib", "vendor" ],
-  "dependencies":  [ "pq", "mysql8", "sqlite3" ],
-  "authors":  [ "Louis Brauer <louis@brauer.family>" ],
-  "version": "0.2.0",
-  "sources":  [
-    "src/**",
-    "test/**",
-    "vendor/**",
+  "warnings": [ "no-unused" ],
+  // "c3c vendor-fetch pq sqlite3" instala as dependencias em lib/<nome>.c3l
+  "dependency-search-paths": [ "lib" ],
+  // O driver MySQL fica de fora daqui: ele precisa da biblioteca C do MySQL
+  // client, que e a menos usual de estar instalada, e uma dependencia obriga
+  // o linker a procura-la. Para compilar e testar com os tres drivers, use o
+  // projeto em with-mysql/.
+  "dependencies": [ "pq", "sqlite3" ],
+  "authors": [ "Louis Brauer <louis@brauer.family>" ],
+  "version": "0.3.0",
+  "sources": [ "src/**" ],
+  "test-sources": [ "test/**" ],
+  "linked-libraries": [],
+  // Onde o Homebrew instala, no macOS com Apple Silicon, as bibliotecas C dos
+  // drivers. Ajuste os caminhos se o seu estiver em outro lugar.
+  "linker-search-paths": [
+    "/opt/homebrew/opt/libpq/lib",
+    "/opt/homebrew/opt/sqlite/lib"
   ],
-  "linked-libraries":  [  ],
-  "linker-search-paths":  [
-      "/opt/homebrew/Cellar/libpq/17.2/lib/",
-      "/opt/homebrew/Cellar/mysql-client@8.0/8.0.40/lib/",
-      "/opt/homebrew/Cellar/sqlite/3.47.2/lib/"
-    ],
   "output": "build",
   "targets": {
+    // O pacote da biblioteca, sql_c3.c3l, para usar como dependencia de outro
+    // projeto. E o alvo padrao: "c3c build" o gera em build/.
     "sql_c3": {
+      "type": "source-lib"
+    },
+    // A mesma biblioteca ja compilada, para linkar diretamente.
+    "sql_c3_static": {
       "type": "static-lib"
     }
   },

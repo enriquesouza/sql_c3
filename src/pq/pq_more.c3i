@@ -1,0 +1,83 @@
+// pq_more.c3i
+//
+// The libpq functions the driver needs on top of the vendor binding in
+// lib/pq.c3l/pq.c3i, which declares only a part of libpq. The types are
+// spelled as they are there: PGconn and PGresult are void pointers, and the
+// integers are the C ones.
+//
+// This section joins the `pq` module of the vendor binding, so its types and
+// its functions are used without a prefix.
+module pq;
+
+// Field codes of PQresultErrorField. Only the one the driver reads is here.
+constdef DiagFieldCode : inline CInt
+{
+	// The SQLSTATE code of an error, five characters.
+	SQLSTATE = 'C',
+}
+
+// The length in bytes of one field of one row, not counting the zero that
+// ends it. NULL is zero. The result is whole in the client, so this is known
+// before any row is read — `PostgresResult.answer_size` sums it all up.
+extern fn CInt getlength(PGresult res, CInt row_number, CInt column_number) @cname("PQgetlength");
+
+// Same declaration as PQexecParams in pq.c3i. `param_types` is an array of
+// Oid, which is an unsigned int of the size of a C int. A zero in it leaves
+// the type of that parameter to the server.
+extern fn PGresult prepare(PGconn conn,
+                           ZString statement_name,
+                           ZString command,
+                           CInt n_params,
+                           CUInt* param_types) @cname("PQprepare");
+
+extern fn PGresult exec_prepared(PGconn conn,
+                                 ZString statement_name,
+                                 CInt n_params,
+                                 ZString* param_values,
+                                 CInt* param_lengths,
+                                 CInt* param_formats,
+                                 CInt result_format) @cname("PQexecPrepared");
+
+// Answers the text of an error field of `res`, or null when the result has no
+// such field. The text belongs to the result.
+extern fn ZString result_error_field(PGresult res, CInt fieldcode) @cname("PQresultErrorField");
+
+// Making a connection without blocking, for connect.c3.
+//
+// The blocking PQconnectdb waits for the server as long as the server makes
+// it: while its accept queue is full, or after it stopped answering. A
+// connection is started with connect_start_params instead and driven by
+// connect_poll, and every wait in between is bounded by the caller.
+
+// What connect_poll answers while a connection is being made.
+//
+// The numbers are the ones of libpq, and only these three have kept theirs
+// across its versions. "The connection is made" was 4 up to libpq 17 and is 3
+// from libpq 18 on, and the value it no longer uses moved with it. It is
+// therefore not listed: the driver ends a connect by the status of the
+// connection, and never by the answer of the poll.
+constset ConnectPoll : inline CInt
+{
+	// The connection cannot be made. PQerrorMessage says why.
+	FAILED = 0,
+	// The socket may be read: call connect_poll again.
+	READING = 1,
+	// The socket may be written: call connect_poll again.
+	WRITING = 2,
+}
+
+// Starts to make a connection without waiting for it. connect_poll drives it
+// from there. `keywords[i]` names a parameter and `values[i]` is its value;
+// both arrays end with a null pointer, and a null value leaves its parameter
+// out. When `expand_dbname` is not zero, the value of `dbname` may be a whole
+// connection string, a URI or a keyword/value list, which is expanded into
+// the parameters it names.
+extern fn PGconn connect_start_params(ZString* keywords, ZString* values, CInt expand_dbname) @cname("PQconnectStartParams");
+
+// Advances the making of `conn` by one step, without waiting: it answers what
+// to wait for before it is called again, as one of the ConnectPoll values, or
+// a value that says the connection is made.
+extern fn CInt connect_poll(PGconn conn) @cname("PQconnectPoll");
+
+// The descriptor of the socket of `conn`, or -1 while it has none.
+extern fn CInt socket(PGconn conn) @cname("PQsocket");

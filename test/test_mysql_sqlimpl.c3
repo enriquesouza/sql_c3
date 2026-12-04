@@ -1,225 +1,271 @@
-module mysql8_test @test @if(!$feature(NO_MYSQL));
+// Tests of the MySQL driver, against a live server.
+//
+// Set SQL_C3_TEST_MYSQL to use another database than the default one. The
+// tests create and drop a table named sql_c3_test there.
+//
+// These tests were carried over to c3c 0.8 without being run against a MySQL
+// server. They have not yet been verified on this version of the driver.
+module mysql_test @feat(MYSQL);
 
 import std::io;
 import sql;
+import testconfig;
 
-String connection_string = "mysql://root@localhost:3306/test";
-
-fn void! test_mysql_success() {
-mem::@report_heap_allocs_in_scope($feature(MEMCHECK))
+fn String connection_string()
 {
-	sql::Connection conn = sql::open("mysql", connection_string)!;
-	defer try conn.close();
-
-	conn.ping()!;
-};
+	return testconfig::connection_string("SQL_C3_TEST_MYSQL", "mysql://root@localhost:3306/test");
 }
 
-fn void! test_mysql_query() {
-mem::@report_heap_allocs_in_scope(false)
+fn void test_mysql_success() @test
 {
-	sql::Connection conn = sql::open("mysql", connection_string)!;
-	defer try conn.close();
+	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))
+	{
+		sql::Connection conn = sql::open("mysql", connection_string())!!;
+		defer conn.close();
 
-	String cmd = `SELECT 1 as an_int, 'hello' as a_string, TRUE as a_bool, null as a_null
-		UNION
-		SELECT 2 as an_int, 'world' as a_string, FALSE as a_bool, null as a_null`;
-	Result res = conn.query(cmd)!;
-
-	usz count = 0;
-	while (res.next()) {
-		count++;
-		int a_num;
-		String a_string;
-		bool a_bool;
-		int* a_null;
-		res.scan(a_num, a_string, a_bool, a_null)!;
-		if (count == 1) {
-			assert(a_num == 1, "a_num should be 1");
-			assert(a_string == "hello", "a_string should be 'hello'");
-			assert(a_bool, "a_bool should be 'true'");
-			assert(a_null == null, "a_null should be null");
-		}
-		if (count == 2) {
-			assert(a_num == 2, "a_num should be 2");
-			assert(a_string == "world", "a_string should be 'world'");
-			assert(!a_bool, "a_bool should be 'false'");
-			assert(a_null == null, "a_null should be null");
-		}
-	}
-
-	assert(count == 2, "Should have fetched two rows");
-};
-}
-
-fn void! test_mysql_fail()
-{
-mem::@report_heap_allocs_in_scope($feature(MEMCHECK))
-{
-	String connection_string = "mysql://WHUUT@loca lhost:3306/test";
-	sql::Connection! conn = sql::open("mysql", connection_string);
-
-	if (catch excuse = conn) {
-		return; // This is what we expect
-	}
-
-	assert(false, "Connection should have failed");
-};
-}
-
-fn void! test_mysql_exec()
-{
-mem::@report_heap_allocs_in_scope($feature(MEMCHECK))
-{
-	sql::Connection conn = sql::open("mysql", connection_string)!;
-	defer conn.close();
-
-	String cmd = `DROP TABLE test`;
-	conn.exec(cmd)!;
-
-	cmd = `CREATE TABLE test (x INT)`;
-	usz affected_rows = conn.exec(cmd) ?? 0;
-	assert(affected_rows == 0, "CREATE TABLE should not affect any rows");
-
-	cmd = `INSERT INTO test VALUES (1)`;
-	affected_rows = conn.exec(cmd) ?? 0;
-	assert(affected_rows == 1, "INSERT INTO should affect 1 row");
-};
-}
-
-fn void! test_mysql_malformed_query() {
-mem::@report_heap_allocs_in_scope($feature(MEMCHECK))
-{
-	sql::Connection conn = sql::open("mysql", connection_string)!;
-	defer conn.close();
-
-	String cmd = `SELECT * FR OM what?`;
-	Result! res = conn.query(cmd);
-
-	if (catch excuse = res) {
-		// This is what we except
-		String error_message = conn.last_error();
-		assert(error_message.contains("error in your SQL syntax"), "expected syntax error, got '%s'", error_message);
-		return;
-	}
-
-	assert(false, "Query should have failed");
-};
-}
-
-fn void! test_mysql_parameterized_query() {
-mem::@report_heap_allocs_in_scope($feature(MEMCHECK))
-{
-	sql::Connection conn = sql::open("mysql", connection_string)!;
-	defer try conn.close();
-
-	String expect2 = "efgh";
-	String expect = "abcd";
-	String cmd = `SELECT ? as a_param, ? as b_param`;
-	Result res = conn.query(cmd, expect, expect2)!;
-	defer res.close();
-
-	assert(res.next(), "expected at least one row, got none");
-
-	String a_param;
-	String b_param;
-	res.scan(a_param, b_param)!;
-
-	assert(a_param == expect);
-	assert(b_param == expect2);
-};
-}
-
-fn void! test_mysql_transaction_success() {
-mem::@report_heap_allocs_in_scope($feature(MEMCHECK))
-{
-	sql::Connection conn = sql::open("mysql", connection_string)!;
-	defer try conn.close();
-
-	conn.tx_begin()!;
-	defer (catch err) {
-		if (catch conn.tx_rollback()) {
-			assert(false, "Rollback failed");
-		}
-	}
-
-	assert(conn.tx_in_progress(), "Transaction should be in progress");
-
-	String cmd = `DROP TABLE IF EXISTS test`;
-	conn.exec(cmd)!;
-
-	cmd = `CREATE TABLE test (x INT)`;
-	usz affected_rows = conn.exec(cmd)!;
-
-	cmd = `INSERT INTO test VALUES (1)`;
-	affected_rows = conn.exec(cmd)!;
-	assert(affected_rows == 1, "INSERT INTO should affect 1 row");
-
-	conn.tx_commit()!;
-	assert(!conn.tx_in_progress(), "Transaction should not be in progress");
-
-	// We expect now this row to exist
-	cmd = `SELECT * FROM test`;
-	Result res = conn.query(cmd)!;
-	defer res.close();
-
-	assert(res.next(), "expected at least one row, got none");
-
-	int x;
-	res.scan(&x)!;
-	assert(x == 1, "x should be 1");
-};
-}
-
-fn void! test_mysql_transaction_rollback() {
-mem::@report_heap_allocs_in_scope($feature(MEMCHECK))
-{
-	sql::Connection conn = sql::open("mysql", connection_string)!;
-	defer try conn.close();
-
-	conn.tx_begin()!;
-	defer (catch err) {
-		if (catch conn.tx_rollback()) {
-			assert(false, "Rollback failed");
-		}
-	}
-
-	assert(conn.tx_in_progress(), "Transaction should be in progress");
-
-	String cmd = `DROP TABLE IF EXISTS test`;
-	conn.exec(cmd)!;
-
-	cmd = `CREATE TABLE test (x INT)`;
-	usz affected_rows = conn.exec(cmd)!;
-
-	cmd = `INSERT INTO test VALUES (1)`;
-	affected_rows = conn.exec(cmd)!;
-	assert(affected_rows == 1, "INSERT INTO should affect 1 row");
-
-	conn.tx_rollback()!;
-	assert(!conn.tx_in_progress(), "Transaction should not be in progress");
-
-	// We expect now this row to not exist
-	cmd = `SELECT * FROM test`;
-	Result res = conn.query(cmd)!;
-	defer res.close();
-
-	assert(!res.next(), "expected no rows, got one");
-};
-}
-
-fn void! test_mysql_double_transaction() {
-mem::@report_heap_allocs_in_scope($feature(MEMCHECK))
-{
-	sql::Connection conn = sql::open("mysql",connection_string)!;
-	defer try conn.close();
-
-	if (catch excuse = conn.tx_begin()) {
-		assert(excuse == sql::Error.TX_ALREADY_IN_PROGRESS, "Transaction should be already in progress");
+		conn.ping()!!;
 	};
+}
 
-	if (try conn.tx_begin()) {
-		assert(false, "Transaction should be already in progress");
-	}
-};
+fn void test_mysql_query() @test
+{
+	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))
+	{
+		sql::Connection conn = sql::open("mysql", connection_string())!!;
+		defer conn.close();
+
+		String cmd = `SELECT 1 as an_int, 'hello' as a_string, TRUE as a_bool, null as a_null
+			UNION ALL
+			SELECT 2 as an_int, 'world' as a_string, FALSE as a_bool, null as a_null`;
+		Result res = conn.query(cmd)!!;
+		defer res.close();
+
+		sz count = 0;
+		while (res.next())
+		{
+			count++;
+			int a_num;
+			String a_string;
+			bool a_bool;
+			int* a_null;
+			res.scan(a_num, a_string, a_bool, a_null)!!;
+			if (count == 1)
+			{
+				assert(a_num == 1, "a_num should be 1");
+				assert(a_string == "hello", "a_string should be 'hello', was '%s'", a_string);
+				assert(a_bool, "a_bool should be true");
+			}
+			if (count == 2)
+			{
+				assert(a_num == 2, "a_num should be 2");
+				assert(a_string == "world", "a_string should be 'world', was '%s'", a_string);
+				assert(!a_bool, "a_bool should be false");
+			}
+			assert(a_null == null, "a_null should be null");
+
+			// Scanned strings are copies on the heap: the test owns them.
+			mem::free(a_string.ptr);
+		}
+
+		assert(count == 2, "Should have fetched two rows, got %d", count);
+	};
+}
+
+fn void test_mysql_fail() @test
+{
+	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))
+	{
+		// The .invalid top level domain is guaranteed to resolve to nothing.
+		if (catch err = sql::open("mysql", "mysql://root@no_such_host.invalid:3306/test"))
+		{
+			assert(err == sql::CONNECTION_FAILURE, "Expected CONNECTION_FAILURE, got %s", err);
+			return;
+		}
+
+		assert(false, "Opening a connection to a host that does not exist should have failed");
+	};
+}
+
+fn void test_mysql_exec() @test
+{
+	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))
+	{
+		sql::Connection conn = sql::open("mysql", connection_string())!!;
+		defer conn.close();
+
+		sz affected_rows = conn.exec(`DROP TABLE IF EXISTS sql_c3_test`)!!;
+		assert(affected_rows == 0, "Dropping a table should not affect any rows");
+
+		affected_rows = conn.exec(`CREATE TABLE sql_c3_test (x INT)`)!!;
+		assert(affected_rows == 0, "Creating a table should not affect any rows");
+
+		affected_rows = conn.exec(`INSERT INTO sql_c3_test VALUES (1)`)!!;
+		assert(affected_rows == 1, "The INSERT should affect 1 row, but did %d", affected_rows);
+
+		// With parameters, the command goes through a prepared statement.
+		affected_rows = conn.exec(`INSERT INTO sql_c3_test VALUES (?)`, 2)!!;
+		assert(affected_rows == 1, "The INSERT with a parameter should affect 1 row, but did %d", affected_rows);
+
+		// Leave the database as it was.
+		conn.exec(`DROP TABLE IF EXISTS sql_c3_test`)!!;
+	};
+}
+
+fn void test_mysql_malformed_query() @test
+{
+	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))
+	{
+		sql::Connection conn = sql::open("mysql", connection_string())!!;
+		defer conn.close();
+
+		String cmd = `SELECT * FR OM what?`;
+		if (catch err = conn.query(cmd))
+		{
+			assert(err == sql::PREPARE_FAILED, "Expected PREPARE_FAILED, got %s", err);
+			assert(conn.last_error().contains("error in your SQL syntax"), "Expected a syntax error, got '%s'", conn.last_error());
+			return;
+		}
+
+		assert(false, "The query should have failed");
+	};
+}
+
+fn void test_mysql_parameterized_query() @test
+{
+	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))
+	{
+		sql::Connection conn = sql::open("mysql", connection_string())!!;
+		defer conn.close();
+
+		String expect = "abcd";
+		String expect2 = "efgh";
+		String cmd = `SELECT ? as a_param, ? as b_param`;
+		Result res = conn.query(cmd, expect, expect2)!!;
+		defer res.close();
+
+		assert(res.next(), "Expected at least one row, got none");
+
+		String a_param;
+		String b_param;
+		res.scan(a_param, b_param)!!;
+
+		assert(a_param == expect, "a_param should be '%s', was '%s'", expect, a_param);
+		assert(b_param == expect2, "b_param should be '%s', was '%s'", expect2, b_param);
+
+		mem::free(a_param.ptr);
+		mem::free(b_param.ptr);
+	};
+}
+
+fn void test_mysql_transaction_success() @test
+{
+	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))
+	{
+		sql::Connection conn = sql::open("mysql", connection_string())!!;
+		defer conn.close();
+
+		// A DDL statement commits implicitly in MySQL. The table is therefore
+		// handled outside of the transaction.
+		String cmd = `DROP TABLE IF EXISTS sql_c3_test`;
+		conn.exec(cmd)!!;
+
+		cmd = `CREATE TABLE sql_c3_test (x INT)`;
+		sz affected_rows = conn.exec(cmd)!!;
+
+		conn.tx_begin()!!;
+		// Leave the transaction, however the test ends.
+		defer
+		{
+			if (conn.tx_in_progress()) (void)conn.tx_rollback();
+		}
+
+		assert(conn.tx_in_progress(), "The transaction should be in progress");
+
+		cmd = `INSERT INTO sql_c3_test VALUES (1)`;
+		affected_rows = conn.exec(cmd)!!;
+		assert(affected_rows == 1, "The INSERT should affect 1 row, but did %d", affected_rows);
+
+		conn.tx_commit()!!;
+		assert(!conn.tx_in_progress(), "The transaction should not be in progress anymore");
+
+		// The transaction was committed, so the row has to exist.
+		cmd = `SELECT * FROM sql_c3_test`;
+		Result res = conn.query(cmd)!!;
+		assert(res.next(), "Expected at least one row, got none");
+
+		int x;
+		res.scan(x)!!;
+		res.close();
+		assert(x == 1, "x should be 1");
+
+		// Leave the database as it was.
+		cmd = `DROP TABLE IF EXISTS sql_c3_test`;
+		conn.exec(cmd)!!;
+	};
+}
+
+fn void test_mysql_transaction_rollback() @test
+{
+	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))
+	{
+		sql::Connection conn = sql::open("mysql", connection_string())!!;
+		defer conn.close();
+
+		// The table is created outside of the transaction, so that its fate
+		// says nothing about the row.
+		String cmd = `DROP TABLE IF EXISTS sql_c3_test`;
+		conn.exec(cmd)!!;
+
+		cmd = `CREATE TABLE sql_c3_test (x INT)`;
+		sz affected_rows = conn.exec(cmd)!!;
+
+		conn.tx_begin()!!;
+		defer
+		{
+			if (conn.tx_in_progress()) (void)conn.tx_rollback();
+		}
+
+		assert(conn.tx_in_progress(), "The transaction should be in progress");
+
+		cmd = `INSERT INTO sql_c3_test VALUES (1)`;
+		affected_rows = conn.exec(cmd)!!;
+		assert(affected_rows == 1, "The INSERT should affect 1 row, but did %d", affected_rows);
+
+		conn.tx_rollback()!!;
+		assert(!conn.tx_in_progress(), "The transaction should not be in progress anymore");
+
+		// The row was rolled back: it has to be gone.
+		cmd = `SELECT * FROM sql_c3_test`;
+		Result res = conn.query(cmd)!!;
+		assert(!res.next(), "Expected no rows, got one");
+		res.close();
+
+		// Leave the database as it was.
+		cmd = `DROP TABLE IF EXISTS sql_c3_test`;
+		conn.exec(cmd)!!;
+	};
+}
+
+fn void test_mysql_double_transaction() @test
+{
+	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))
+	{
+		sql::Connection conn = sql::open("mysql", connection_string())!!;
+		defer conn.close();
+
+		conn.tx_begin()!!;
+		defer
+		{
+			if (conn.tx_in_progress()) (void)conn.tx_rollback();
+		}
+
+		if (catch err = conn.tx_begin())
+		{
+			assert(err == sql::TX_ALREADY_IN_PROGRESS, "Expected TX_ALREADY_IN_PROGRESS, got %s", err);
+		}
+		else
+		{
+			assert(false, "Beginning a second transaction should have failed");
+		}
+	};
 }
