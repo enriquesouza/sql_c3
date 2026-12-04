@@ -583,3 +583,163 @@ fn sz Pool.conns_available(&self)
 	self.mu.unlock();
 	return taken < self.max_open_conns ? self.max_open_conns - taken : 0;
 }
+
+// ---------------------------------------------------------------------------
+// One query, one checkout
+//
+// The doors below take a connection out of the pool, run one command on it,
+// and give it back before they answer: the checkout lives and dies inside
+// the door, on every exit path, and a caller cannot hold a connection by
+// forgetting it. The answer of a command is whole in the client when the
+// door returns — PostgreSQL buffers its results, and these doors copy or
+// scan the answer before the connection goes back — so the caller reads
+// what it received after the release, as it must.
+//
+// A multi-statement scope holds the checkout through one of the body doors
+// at the end of this section, which give the connection back on every exit
+// path, whatever the body answers.
+// ---------------------------------------------------------------------------
+
+<*
+	Runs `command` on a connection of `pool`, which is given back before this
+	answers: one query, one checkout. It is `Connection.exec` on a connection
+	that is taken and released here.
+
+	@return "How many rows the command affected"
+	@return? COMMAND_FAILED, PARAM_BINDING_FAILED : "The command failed, or a parameter could not be bound"
+	@return? POOL_EXHAUSTED, UNKNOWN_DRIVER, CONNECTION_FAILURE : "No connection could be taken, or none could be opened"
+*>
+fn sz? pool_exec(Pool* pool, String command, args...)
+{
+	Connection conn = pool.acquire()!;
+	defer (void)pool.release(conn);
+	return conn.exec(command, ...args);
+}
+
+<*
+	Runs `command` on a connection of `pool`, which is given back before this
+	answers, and reads its first row as a `Row`. The strings and the arrays
+	of the row are on the heap, and stay valid after the release: the caller
+	releases them with `@free_scanned`.
+
+	@return "The first row of the result"
+	@return? NOT_FOUND : "The result has no row"
+	@return? COMMAND_FAILED, PARSE_ERROR, UNSUPPORTED_SCAN_TYPE : "The command failed, or the row could not be scanned"
+	@return? POOL_EXHAUSTED, UNKNOWN_DRIVER, CONNECTION_FAILURE : "No connection could be taken, or none could be opened"
+*>
+fn Row? pool_query_row(Pool* pool, String command, args...) <Row>
+{
+	Connection conn = pool.acquire()!;
+	defer (void)pool.release(conn);
+	return query_row{Row}(conn, command, ...args);
+}
+
+<*
+	Runs `command` on a connection of `pool`, which is given back before this
+	answers, and reads every row of its result as a `Row`. The strings and
+	the arrays of the rows are on the heap, and stay valid after the release:
+	the caller releases each row with `@free_scanned`, and the list with
+	`free`.
+
+	@return "Every row of the result, in order"
+	@return? COMMAND_FAILED, PARSE_ERROR, UNSUPPORTED_SCAN_TYPE : "The command failed, or a row could not be scanned"
+	@return? POOL_EXHAUSTED, UNKNOWN_DRIVER, CONNECTION_FAILURE : "No connection could be taken, or none could be opened"
+*>
+fn List{Row}? pool_query_rows(Pool* pool, String command, args...) <Row>
+{
+	Connection conn = pool.acquire()!;
+	defer (void)pool.release(conn);
+	return query_rows{Row}(conn, command, ...args);
+}
+
+<*
+	Runs `command` on a connection of `pool`, which is given back before this
+	answers, and answers every row in one block of memory, as `collect_rows`
+	does. The block is the caller's to release, with `Rows.free`, and stays
+	valid after the release.
+
+	@return "Every row of the result, in order"
+	@return? COMMAND_FAILED, PARSE_ERROR, UNSUPPORTED_SCAN_TYPE : "The command failed, or a row could not be scanned"
+	@return? POOL_EXHAUSTED, UNKNOWN_DRIVER, CONNECTION_FAILURE : "No connection could be taken, or none could be opened"
+*>
+fn Rows{Row}? pool_collect_rows(Pool* pool, String command, args...) <Row>
+{
+	Connection conn = pool.acquire()!;
+	defer (void)pool.release(conn);
+	return collect_rows{Row}(conn, command, ...args);
+}
+
+// ---------------------------------------------------------------------------
+// The scopes that hold a checkout
+//
+// One door per statement is what most callers want, above. A caller that
+// needs several commands on one connection — a transaction, mostly — hands
+// a body to one of the doors here: the checkout is taken before the body
+// runs and given back after it answers, whether it answers with a value or
+// with a fault. The give-back is the door's, and not the caller's to
+// remember.
+//
+//     fn void? book_the_stories(void* context, Connection conn)
+//     {
+//         conn.exec(`INSERT INTO totals VALUES (1)`)?;
+//         conn.tx_commit()?;          // A scope that writes commits.
+//         return;
+//     }
+//
+//     pool.in_transaction(book_the_stories, null)?;
+//
+// A body that exits before the commit — a fault, or no commit at all —
+// leaves the transaction open, and the release reads the open flag of the
+// connection itself: what was not proven committed is rolled back, and the
+// connection is never pooled as one that is in a transaction.
+// ---------------------------------------------------------------------------
+
+// What a scope body runs on the connection the pool checked out for it.
+alias ConnectionBody = fn void?(void* context, Connection conn);
+
+<*
+	Takes a connection out of the pool, runs `body` on it, and gives it back
+	on every exit path: when `body` answers, and when it answers with a
+	fault. For a scope that runs several commands on one connection, without
+	a transaction.
+
+	The connection is the body's for the call, and the body's fault passes
+	through. A body that wants the connection for longer than the call has
+	to take the checkout itself, with `acquire` and `release`.
+
+	@param body : "What runs on the connection"
+	@param context : "Handed to the body, for whatever it carries"
+	@return? POOL_EXHAUSTED, UNKNOWN_DRIVER, CONNECTION_FAILURE : "No connection could be taken, or none could be opened"
+*>
+fn void? Pool.with_connection(&self, ConnectionBody body, void* context)
+{
+	Connection conn = self.acquire()!;
+	// A release that cannot roll the transaction back closes the connection
+	// itself, which is the best the give-back can do: its fault has nowhere
+	// to go at scope exit, and says nothing the caller could act on.
+	defer (void)self.release(conn);
+	body(context, conn)!;
+}
+
+<*
+	Takes a connection out of the pool, begins a transaction on it, runs
+	`body`, and gives the connection back on every exit path: when `body`
+	answers, and when it answers with a fault. The release rolls back a
+	transaction still open, so a body that skips `tx_commit`, or faults
+	before it, writes nothing — the open flag of the connection itself is
+	what release reads, not what the body claims.
+
+	@param body : "What runs in the transaction"
+	@param context : "Handed to the body, for whatever it carries"
+	@return? POOL_EXHAUSTED, UNKNOWN_DRIVER, CONNECTION_FAILURE : "No connection could be taken, or none could be opened"
+	@return? COMMAND_FAILED : "The server refused the BEGIN, or the body's fault was one of its own"
+	@return? TX_ALREADY_IN_PROGRESS : "The connection came out of the pool in a transaction"
+*>
+fn void? Pool.in_transaction(&self, ConnectionBody body, void* context)
+{
+	Connection conn = self.acquire()!;
+	// See `with_connection`: the give-back discards what release answers.
+	defer (void)self.release(conn);
+	conn.tx_begin()!;
+	body(context, conn)!;
+}
