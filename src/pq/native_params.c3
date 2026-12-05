@@ -9,6 +9,9 @@
 //   T[] and List{T} of long, int, double, bool, String
 //                         -> the array type of the element
 //
+// A pointer to a value is the value it points to, and a null pointer is a
+// SQL NULL: a `double*` is bound as that double, or as NULL.
+//
 // The type of a parameter is only known at runtime, as the typeid of the
 // `any` that carries it. A typeid says its kind, its size and, of a slice,
 // its element; it does not say which element a List has, so the five lists
@@ -302,15 +305,17 @@ fn bool argument_list_holds_a_native(args...)
 {
 	foreach (argument : args)
 	{
-		if (sql::param_is_null(argument)) continue;
-		if (is_native_type(argument.type)) return true;
+		any value = sql::param_value(argument);
+		if (sql::param_is_null(value)) continue;
+		if (is_native_type(value.type)) return true;
 	}
 	return false;
 }
 
 // Binds every argument of `command` the way its type asks and runs it: a
 // native type in the binary format, anything else as text, and a null
-// pointer as SQL NULL.
+// pointer as SQL NULL. A pointer that is not null binds the value it points
+// to.
 //
 // @return? sql::PARAM_BINDING_FAILED : "A text parameter holds a zero byte"
 fn PGresult? PostgresConnection.bind_native_and_exec(&self, String command, args...)
@@ -337,16 +342,17 @@ fn PGresult? PostgresConnection.bind_native_and_exec(&self, String command, args
 
 	foreach (index, argument : args)
 	{
-		if (sql::param_is_null(argument))
+		any value = sql::param_value(argument);
+		if (sql::param_is_null(value))
 		{
 			types[index] = (Oid)0;
 			formats[index] = PARAM_FORMAT_TEXT;
 			lengths[index] = 0;
 			values[index] = null;
 		}
-		else if (is_native_type(argument.type))
+		else if (is_native_type(value.type))
 		{
-			encode_native(&params[index], mem, argument.type, argument.ptr);
+			encode_native(&params[index], mem, value.type, value.ptr);
 			types[index] = params[index].oid;
 			formats[index] = PARAM_FORMAT_BINARY;
 			lengths[index] = params[index].length;
@@ -357,7 +363,7 @@ fn PGresult? PostgresConnection.bind_native_and_exec(&self, String command, args
 			DString text = {};
 			text.init(mem);
 			defer text.free();
-			text.appendf("%s", argument)!;
+			text.appendf("%s", value)!;
 			foreach (byte : text.str_view())
 			{
 				if (byte == 0) return sql::PARAM_BINDING_FAILED~;

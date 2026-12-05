@@ -33,6 +33,30 @@ fn bool param_is_null(any value)
 	return *(void**)value.ptr == null;
 }
 
+<*
+	The value a parameter carries, for the driver to bind.
+
+	A parameter that is a pointer stands for the value it points to, or for a
+	SQL NULL when it points to nothing: that is how a nullable column is
+	written, as a `String*` or a `double*`. The `any` of an argument points at
+	the argument itself, so for a pointer it points at the pointer. This
+	answers the `any` of what is to be bound: the value the pointer points to,
+	when there is one.
+
+	A pointer that is null is answered as it came, and `param_is_null` tells
+	it apart. A `char*` is a zero-ended text, and is answered as it came.
+*>
+fn any param_value(any value)
+{
+	while (value.type.kind == TypeKind.POINTER && value.type.inner != char::typeid)
+	{
+		void* pointed = *(void**)value.ptr;
+		if (pointed == null) break;
+		value = any_make(pointed, value.type.inner);
+	}
+	return value;
+}
+
 // ---------------------------------------------------------------------------
 // Scanning into `any` destinations
 // ---------------------------------------------------------------------------

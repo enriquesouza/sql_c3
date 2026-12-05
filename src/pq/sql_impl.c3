@@ -246,9 +246,10 @@ fn PGresult? PostgresConnection.bind_parameters_and_exec(&self, String command, 
 
 	foreach (idx, val : args)
 	{
-		if (sql::param_is_null(val)) continue;
+		any value = sql::param_value(val);
+		if (sql::param_is_null(value)) continue;
 		texts[idx].init(mem);
-		texts[idx].appendf("%s", val)!;
+		texts[idx].appendf("%s", value)!;
 
 		// A text parameter reaches libpq as a zero-ended string: a zero byte
 		// inside it would cut it short, without anyone noticing.

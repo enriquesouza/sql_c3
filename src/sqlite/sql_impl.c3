@@ -208,7 +208,8 @@ fn void? SqliteConnection.bind_parameters(&self, SqliteStmt stmt, args...)
 	foreach (idx, val : args)
 	{
 		sqlite3::SqliteResult ret;
-		if (sql::param_is_null(val))
+		any value = sql::param_value(val);
+		if (sql::param_is_null(value))
 		{
 			ret = sqlite3::bind_null(stmt, (CInt)idx + 1);
 		}
@@ -217,7 +218,7 @@ fn void? SqliteConnection.bind_parameters(&self, SqliteStmt stmt, args...)
 			DString text;
 			text.init(mem);
 			defer (void)text.free();
-			text.appendf("%s", val)!;
+			text.appendf("%s", value)!;
 			// The text reaches SQLite ended by a NUL: a zero byte inside it
 			// would cut it short, without anyone noticing.
 			foreach (c : text.str_view())

@@ -386,7 +386,8 @@ fn MysqlParams? bind_parameters(MysqlStmt stmt, args...)
 	foreach (idx, val : args)
 	{
 		MysqlBind bind = {};
-		if (sql::param_is_null(val))
+		any value = sql::param_value(val);
+		if (sql::param_is_null(value))
 		{
 			nulls[idx] = true;
 			bind.is_null = &nulls[idx];
@@ -397,7 +398,7 @@ fn MysqlParams? bind_parameters(MysqlStmt stmt, args...)
 			text.init(mem);
 			defer (void)text.free();
 
-			if (catch err = text.appendf("%s", val))
+			if (catch err = text.appendf("%s", value))
 			{
 				free_parameters(binds.ptr, texts, nulls);
 				return err~;

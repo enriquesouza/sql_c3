@@ -134,3 +134,54 @@ Review notes on it:
    and does not re-emit the package when only a test changed. `c3c test` is
    the only gate here; a consumer of `build/sql_c3.c3l` runs whatever the
    last `build` emitted, stale or not — delete `build/` before trusting it.
+
+## Added after the native binding: a pointer parameter is the value it points to
+
+A thirteenth law, found by the application's booking stories: a parameter
+that is a **non-null pointer** was bound as the **text of its address**
+(`0x16b8…`), in all three drivers. The suite had only ever passed null
+pointers, so it never showed. A `String*` thumbnail / note, a `double*`
+amount, a `long*` dedup id would all have been written as addresses.
+
+The fix is one generic door, `sql::param_value(any)`, beside `param_is_null`:
+it follows a pointer to the value it points to (and through a pointer to a
+pointer), leaves a null pointer for `param_is_null` to tell apart, and leaves
+a `char*` (a zero-ended text) untouched. Each driver's bind loop now formats
+`param_value(val)` instead of `val`. A non-null `double*`/`DateTime*` is thus
+bound in the binary format of its element, exactly like the bare value.
+
+| c3c 0.8.6 fact | consequence |
+|---|---|
+| `any` cannot be written (no non-empty initializer, no field assignment) | build the followed value with the `any_make(ptr, typeid)` builtin |
+| a direct call to an `any` parameter derefs `&x` and turns a `ZString` into a slice | the unit tests pass every argument through a varargs list, the way a driver receives it |
+
+Files: `src/sql/scanner.c3` (`param_value`), one bind-loop line in each of
+`src/pq/sql_impl.c3`, `src/pq/native_params.c3`, `src/sqlite/sql_impl.c3`,
+`src/mysql/sql_impl.c3`; tests `test_param_value.c3`,
+`test_pq_pointer_params.c3`, `test_sqlite_pointer_params.c3`, and native
+comparison/forward/pool cases in `test_pq_native_params.c3`. **187 of 187**
+pass. The MySQL driver compiles with `-D MYSQL` but cannot be linked on this
+machine (no `libmysqlclient`), so its one-line change is type-checked, not run.
+
+Review notes on it:
+
+1. **The native write/comparison of a `DateTime` depends on the session time
+   zone.** A `DateTime` parameter is typed `timestamptz`; into a `timestamp
+   without time zone` column the server converts by the session zone, and
+   `$2 < check_out_date` converts the column by it too. The old text path
+   (untyped parameter) let the server infer the column's type and did not
+   depend on the zone. The application's schema is mixed (69 `timestamptz` /
+   45 `timestamp` columns), so no single typing is zone-independent; the
+   session must be UTC. The application now pins it once at the composition
+   root (`main`), not in a domain. Measured: in a `-03` session, inserting
+   `TIMESTAMPTZ '2040-09-01 09:00+00'` into a `timestamp` column stores
+   `2040-09-01 06:00:00`.
+2. **A consumer bug the typed reads exposed (fixed in the application, not
+   here):** an unaliased `SELECT EXISTS(...)` answers a column named
+   `?column?`; a row struct must carry `@SqlName("?column?")` to read it, or
+   the field stays at its zero value. The fork matches columns by name.
+3. **Dependency resolution is last-path-wins, not first.** When the same
+   `.c3l` name exists in several `dependency-search-paths`, c3c 0.8.6 uses
+   the LAST one. A consumer that vendores a patched package in `lib/` but
+   also lists the fork's `build/` later will compile the fork's build, not
+   the vendored copy. Keep the vendored path last, or vendor every dep.
