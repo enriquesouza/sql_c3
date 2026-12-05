@@ -216,12 +216,22 @@ fn PGresult? PostgresConnection.run_params(&self, String command, ZString[] para
 // parameter is used in the command, unless the command is a registered
 // statement with declared parameter types.
 //
+// A parameter of a native type — a timestamp, a real number, an array or a
+// list — is sent in the binary format of PostgreSQL instead, see
+// native_params.c3; a command with any such parameter does not run as a
+// prepared statement.
+//
 // A command that is registered as a prepared statement is run as one, see
 // `register_prepared`. Any other command is sent as it is.
 //
 // @return? COMMAND_FAILED : "The server rejected the command, or the connection is gone"
 fn PGresult? PostgresConnection.bind_parameters_and_exec(&self, String command, args...)
 {
+	if (sql_pq::argument_list_holds_a_native(...args))
+	{
+		return self.bind_native_and_exec(command, ...args);
+	}
+
 	ZString[] param_values = mem::new_array(ZString, args.len);
 
 	// The texts live until the command was run: libpq reads them there. The
