@@ -8,7 +8,7 @@
   // client, que e a menos usual de estar instalada, e uma dependencia obriga
   // o linker a procura-la. Para compilar e testar com os tres drivers, use o
   // projeto em with-mysql/.
-  "dependencies": [ "pq", "sqlite3" ],
+  "dependencies": [ "pq", "sqlite3", "json_c3" ],
   "authors": [ "Louis Brauer <louis@brauer.family>" ],
   "version": "0.3.0",
   "sources": [ "src/**" ],

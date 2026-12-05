@@ -7,7 +7,7 @@
   "langrev": "1",
   "warnings": [ "no-unused" ],
   "dependency-search-paths": [ "../lib" ],
-  "dependencies": [ "pq", "mysql8", "sqlite3" ],
+  "dependencies": [ "pq", "mysql8", "sqlite3", "json_c3" ],
   // Liga o driver MySQL e os testes dele, que ficam de fora do projeto padrao.
   "features": [ "MYSQL" ],
   "authors": [ "Louis Brauer <louis@brauer.family>" ],

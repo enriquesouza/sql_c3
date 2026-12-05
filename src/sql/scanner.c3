@@ -15,6 +15,13 @@ attrmacro @SqlName(value) = @tag("sql_name", value);
 //     String secret @SqlOmit;
 attrmacro @SqlOmit = @tag("sql_omit", true);
 
+// Reads a JSONB (or JSON text) column into a native struct or Object* field,
+// parsing the cell through json_c3 inside the reflection — the app never calls
+// json. The field is one column leaf, not a struct walked field by field:
+//     PricesDocument prices @SqlJsonb;
+//     Object* payload;            // Object* is inferred, no tag needed
+attrmacro @SqlJsonb = @tag("sql_jsonb", true);
+
 // ---------------------------------------------------------------------------
 // Binding parameters
 // ---------------------------------------------------------------------------

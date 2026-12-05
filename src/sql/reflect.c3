@@ -1,7 +1,9 @@
 module sql;
 
 import std::collections::list;
+import std::collections::object;
 import std::time;
+import json_c3;
 
 // ---------------------------------------------------------------------------
 // Scanning a row into a struct, at compile time
@@ -112,12 +114,31 @@ macro bool holds_fields($Ty) @const
 	return false;
 }
 
+// True at compile time when a field is read as ONE JSONB column parsed into a
+// native value: tagged `@SqlJsonb`, or an `Object*` (inferred, no tag). Such a
+// field is a single column leaf — its cell text goes through json_c3::fromJson
+// inside the reflection — and is never walked field by field nor released to
+// the scan allocator (fromJson lives on tmem).
+macro bool is_jsonb($field) @const
+{
+	$if $field.has_tag("sql_jsonb"):
+		return true;
+	$endif
+	$if $field.type == Object*:
+		return true;
+	$endif
+	return false;
+}
+
 // True at compile time when `scan_row` reads the field: it holds fields to
 // read, or its type can be scanned, and it is not tagged `@SqlOmit`.
 macro bool is_read($field) @const
 {
 	$if $field.has_tag("sql_omit"):
 		return false;
+	$endif
+	$if is_jsonb($field):
+		return true;
 	$endif
 	$if holds_fields($field.type):
 		return true;
@@ -210,11 +231,15 @@ macro int @column_count($Type) @const
 	$foreach $field : $Type::members:
 		$if !$field.has_tag("sql_omit"):
 			var $FieldType = $field.type;
-			$if holds_fields($FieldType):
-				$count = $count + @column_count($FieldType);
+			$if is_jsonb($field):
+				$count = $count + 1;
 			$else
-				$if may_scan($FieldType):
-					$count = $count + 1;
+				$if holds_fields($FieldType):
+					$count = $count + @column_count($FieldType);
+				$else
+					$if may_scan($FieldType):
+						$count = $count + 1;
+					$endif
 				$endif
 			$endif
 		$endif
@@ -241,25 +266,43 @@ macro void? @walk_fields($Type, $find, sql::Result res, #allocator, #row, #colum
 	{
 		$if !$field.has_tag("sql_omit"):
 			var $FieldType = $field.type;
-			$if holds_fields($FieldType):
-				// A struct inside the struct: its fields are read the same way.
-				@walk_fields($FieldType, $find, res, #allocator, &#row.$field, #columns, #next)!;
-			$else
-				$if may_scan($FieldType):
-					$if $find:
-						String column = $field.name;
-						$if $field.has_tag("sql_name"):
-							column = $field.get_tag("sql_name");
-						$endif
-						#columns[*#next] = res.column_index(column);
-					$else
-						int column_index = #columns[*#next];
-						if (column_index >= 0)
-						{
-							read_field_in{$FieldType}(#allocator, res, (sz)column_index, &#row.$field)!;
-						}
+			$if is_jsonb($field):
+				// One JSONB column, parsed into the native field by json_c3.
+				$if $find:
+					String column = $field.name;
+					$if $field.has_tag("sql_name"):
+						column = $field.get_tag("sql_name");
 					$endif
-					*#next = *#next + 1;
+					#columns[*#next] = res.column_index(column);
+				$else
+					int column_index = #columns[*#next];
+					if (column_index >= 0)
+					{
+						read_jsonb_in{$FieldType}(#allocator, res, (sz)column_index, &#row.$field)!;
+					}
+				$endif
+				*#next = *#next + 1;
+			$else
+				$if holds_fields($FieldType):
+					// A struct inside the struct: its fields are read the same way.
+					@walk_fields($FieldType, $find, res, #allocator, &#row.$field, #columns, #next)!;
+				$else
+					$if may_scan($FieldType):
+						$if $find:
+							String column = $field.name;
+							$if $field.has_tag("sql_name"):
+								column = $field.get_tag("sql_name");
+							$endif
+							#columns[*#next] = res.column_index(column);
+						$else
+							int column_index = #columns[*#next];
+							if (column_index >= 0)
+							{
+								read_field_in{$FieldType}(#allocator, res, (sz)column_index, &#row.$field)!;
+							}
+						$endif
+						*#next = *#next + 1;
+					$endif
 				$endif
 			$endif
 		$endif
@@ -389,6 +432,31 @@ fn void? read_field_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 	$else
 		read_value{FieldType}(allocator, res, column, field)!;
 	$endif
+}
+
+// Reads the JSONB (or JSON text) column `column` into the native field `*field`
+// — a struct, a struct pointer, or an Object* — by parsing the cell text through
+// json_c3 inside the reflection. The app never calls json: the compiler writes
+// the mapping, JSONB cells included.
+//
+// NULL answers the zero struct / a null pointer, as `store` does. The parsed
+// value's strings, arrays and pointees live on tmem (json_c3 is tmem-only), so
+// `release_scanned_in` skips jsonb fields — they die with the temp pool, never
+// freed to the scan allocator.
+fn void? read_jsonb_in(Allocator allocator, sql::Result res, sz column, FieldType* field) <FieldType>
+{
+	bool is_null = false;
+	String raw = column_of(res, column, &is_null);
+	if (is_null)
+	{
+		$if FieldType::kind == TypeKind.POINTER:
+			*field = null;
+		$else
+			*field = (FieldType){};
+		$endif
+		return;
+	}
+	*field = json_c3::fromJson{FieldType}(raw) ?? PARSE_ERROR~!;
 }
 
 // ---------------------------------------------------------------------------
@@ -529,14 +597,22 @@ macro bool @reads_column($Type, #name)
 		{
 			var $FieldType = $field.type;
 			$if is_read($field):
-				$if holds_fields($FieldType):
-					if (@reads_column($FieldType, #name)) read = true;
-				$else
+				$if is_jsonb($field):
 					String column = $field.name;
 					$if $field.has_tag("sql_name"):
 						column = $field.get_tag("sql_name");
 					$endif
 					if (column == #name) read = true;
+				$else
+					$if holds_fields($FieldType):
+						if (@reads_column($FieldType, #name)) read = true;
+					$else
+						String column = $field.name;
+						$if $field.has_tag("sql_name"):
+							column = $field.get_tag("sql_name");
+						$endif
+						if (column == #name) read = true;
+					$endif
 				$endif
 			$endif
 		}
@@ -593,15 +669,23 @@ macro void @collect_columns($Type, #names)
 		{
 			var $FieldType = $field.type;
 			$if !$field.has_tag("sql_omit"):
-				$if holds_fields($FieldType):
-					@collect_columns($FieldType, #names);
+				$if is_jsonb($field):
+					String column = $field.name;
+					$if $field.has_tag("sql_name"):
+						column = $field.get_tag("sql_name");
+					$endif
+					#names.push(column);
 				$else
-					$if may_scan($FieldType):
-						String column = $field.name;
-						$if $field.has_tag("sql_name"):
-							column = $field.get_tag("sql_name");
+					$if holds_fields($FieldType):
+						@collect_columns($FieldType, #names);
+					$else
+						$if may_scan($FieldType):
+							String column = $field.name;
+							$if $field.has_tag("sql_name"):
+								column = $field.get_tag("sql_name");
+							$endif
+							#names.push(column);
 						$endif
-						#names.push(column);
 					$endif
 				$endif
 			$endif
@@ -958,8 +1042,9 @@ fn void release_scanned_in(Allocator allocator, Val* value) <Val>
 		// The type of the field, named so that its properties can be read.
 		var $FieldType = $field.type;
 		// A field tagged `@SqlOmit` is never read, and so never released: what
-		// it holds is not there because of a read.
-		$if !$field.has_tag("sql_omit"):
+		// it holds is not there because of a read. A jsonb field is parsed on
+		// tmem by json_c3, so it dies with the temp pool — never freed here.
+		$if !$field.has_tag("sql_omit") &&& !is_jsonb($field):
 			release_field{$FieldType}(allocator, &value.$field);
 		$endif
 	}
