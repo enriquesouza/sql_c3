@@ -91,3 +91,46 @@ modules) need a live PostgreSQL: `SQL_C3_TEST_PG` overrides
    uncommitted-then-snapshotted edits there); the new doors are documented
    in their doc comments. A README pass over the new doors is wanted
    before any release.
+
+## Added after the eleven laws: native parameter binding (c444579)
+
+A twelfth law, from the application's side: a timestamp, a real number and
+an array are bound in the binary format of PostgreSQL, and no caller
+formats a date or a number into text to reach the database.
+
+| what is passed | what the server receives |
+|---|---|
+| `DateTime`, `TzDateTime` | `timestamptz` — the microseconds intact (text bound dropped them) |
+| `double`, `float` | `float8` — the exact value (text bound kept six decimals) |
+| `T[]`, `List{T}` of `long`, `int`, `double`, `bool`, `String` | the array type of the element (text bound sent `[1, 2, 3]`, which is not an array literal) |
+| `long`, `int`, `bool`, `String` | text, as before |
+| a null pointer | SQL NULL, as before |
+
+Files: `src/pq/native_params.c3` (new), one dispatch line in
+`bind_parameters_and_exec`, `test/test_pq_native_params.c3` and
+`test/test_pq_native_bytes.c3`. 173 of 173 tests pass.
+
+Review notes on it:
+
+1. **A command with a native parameter does not run as a prepared
+   statement**: it goes through `PQexecParams` with a format per parameter.
+   Mixing binary parameters with `PQexecPrepared` is possible (it takes the
+   same arrays) and was left out to keep this change to one dispatch point.
+2. **Two defects were caught by reading values back, not lengths.** The
+   first array header named the Oid of the array type where the element type
+   belongs; the first elements were copied in the machine's byte order. Both
+   passed a length-only assertion and both would have corrupted every stored
+   array. The round-trip tests now compare the values.
+3. **A `timestamptz` read into a `DateTime` is the wall clock of the
+   session**, not the instant: on a session at `-03` the same column read
+   into a `TzDateTime` answers the instant, and into a `DateTime` answers
+   it three hours off. That is the fork's existing read behaviour, not a
+   change of this commit — and it is why an application that reads
+   timestamps into `DateTime` must pin the session to UTC
+   (`connect_settings().timezone = "UTC"`). The application does; the new
+   tests do. Worth a decision of its own: should `DateTime` be the instant?
+4. **`c3c build` of a `source-lib` target does not type-check the sources.**
+   It answers `created` for a package holding sources that do not compile,
+   and does not re-emit the package when only a test changed. `c3c test` is
+   the only gate here; a consumer of `build/sql_c3.c3l` runs whatever the
+   last `build` emitted, stale or not — delete `build/` before trusting it.
