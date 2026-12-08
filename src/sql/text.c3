@@ -587,10 +587,14 @@ fn void? convert_element(Allocator allocator, Ar* out, String element) <Ar>
 				*out = (element == "t" || element == "true" || element == "1");
 			$else
 				$if Ar == double:
-					*out = element.to_double() ?? PARSE_ERROR~!;
+					double? parsed = element.to_double();
+					if (catch parsed) return PARSE_ERROR~;
+					*out = parsed;
 				$else
 					$if Ar == float:
-						*out = element.to_float() ?? PARSE_ERROR~!;
+						float? parsed = element.to_float();
+						if (catch parsed) return PARSE_ERROR~;
+						*out = parsed;
 					$else
 						$if Ar == DateTime:
 							bool has_tz = false;
@@ -609,7 +613,9 @@ fn void? convert_element(Allocator allocator, Ar* out, String element) <Ar>
 									out.decode(copy)!;
 								$else
 									if (!is_decimal_integer(element)) return PARSE_ERROR~;
-									*out = string::to_integer{Ar}(element) ?? PARSE_ERROR~!;
+									Ar? parsed = string::to_integer{Ar}(element);
+									if (catch parsed) return PARSE_ERROR~;
+									*out = parsed;
 								$endif
 							$endif
 						$endif

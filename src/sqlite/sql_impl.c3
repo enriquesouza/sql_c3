@@ -220,7 +220,7 @@ fn void? SqliteConnection.bind_parameters(&self, SqliteStmt stmt, args...)
 			DString text;
 			text.init(mem);
 			defer (void)text.free();
-			text.appendf("%s", value)!;
+			if (catch text.appendf("%s", value)) return sql::PARAM_BINDING_FAILED~;
 			// The text reaches SQLite ended by a NUL: a zero byte inside it
 			// would cut it short, without anyone noticing.
 			foreach (c : text.str_view())

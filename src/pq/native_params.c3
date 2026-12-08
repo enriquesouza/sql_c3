@@ -363,7 +363,7 @@ fn PGresult? PostgresConnection.bind_native_and_exec(&self, String command, args
 			DString text = {};
 			text.init(mem);
 			defer text.free();
-			text.appendf("%s", value)!;
+			if (catch text.appendf("%s", value)) return sql::PARAM_BINDING_FAILED~;
 			foreach (byte : text.str_view())
 			{
 				if (byte == 0) return sql::PARAM_BINDING_FAILED~;

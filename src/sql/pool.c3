@@ -119,8 +119,12 @@ fn Pool*? create_pool_with_wait(String driver_id, String connection_string, sz m
 {
 	Pool* pool = mem::new(Pool);
 	defer catch mem::free(pool);
-	pool.mu.init()!;
-	pool.slot_free.init()!;
+	if (catch err = pool.mu.init()) return err~;
+	if (catch err = pool.slot_free.init())
+	{
+		pool.mu.destroy();
+		return err~;
+	}
 	// The pool keeps its own copy, so the caller's strings may be temporary.
 	pool.driver_id = driver_id.copy(mem);
 	pool.connection_string = connection_string.copy(mem);

@@ -250,7 +250,7 @@ fn PGresult? PostgresConnection.bind_parameters_and_exec(&self, String command, 
 		any value = sql::param_value(val);
 		if (sql::param_is_null(value)) continue;
 		texts[idx].init(mem);
-		texts[idx].appendf("%s", value)!;
+		if (catch texts[idx].appendf("%s", value)) return sql::PARAM_BINDING_FAILED~;
 
 		// A text parameter reaches libpq as a zero-ended string: a zero byte
 		// inside it would cut it short, without anyone noticing.
@@ -296,7 +296,9 @@ fn sz? PostgresConnection.exec(&self, String command, args...) @dynamic
 	// is empty for a command that affects no rows, such as CREATE TABLE.
 	String affected = pq::cmd_tuples(result).str_view();
 	if (affected.len == 0) return 0;
-	return (sz)(affected.to_ulong()!);
+	ulong? parsed = affected.to_ulong();
+	if (catch parsed) return sql::PARSE_ERROR~;
+	return (sz)parsed;
 }
 
 // Runs a transaction statement, which has to answer COMMAND_OK.

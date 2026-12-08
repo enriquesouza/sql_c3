@@ -457,7 +457,9 @@ fn void? read_jsonb_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 		$endif
 		return;
 	}
-	*field = json_c3::from_json{FieldType}(raw) ?? PARSE_ERROR~!;
+	FieldType? parsed = json_c3::from_json{FieldType}(raw);
+	if (catch parsed) return PARSE_ERROR~;
+	*field = parsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -798,7 +800,8 @@ fn String[] repeated_fields() <Row>
 	room out of a pool of 256 KB. Another arena is the
 	`BackedArenaAllocator` of the standard library, which grows as needed:
 
-	    allocators::BackedArenaAllocator* arena = allocators::new_backed_allocator(mem::MB, mem)!!;
+	    allocators::BackedArenaAllocator*? arena = allocators::new_backed_allocator(mem::MB, mem);
+	    if (catch arena) return;
 	    List{Listing} rows = sql::query_rows_in((Allocator)arena, conn, cmd)!;
 	    // [... use rows ...]
 	    arena.destroy();

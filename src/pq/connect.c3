@@ -122,26 +122,25 @@ fn ZString? startup_options()
 {
 	DString text;
 	text.init(mem, 64);
+	defer text.free();
 	if (settings.statement_timeout_ms > 0)
 	{
-		text.appendf("-c statement_timeout=%d", settings.statement_timeout_ms)!;
+		if (catch text.appendf("-c statement_timeout=%d", settings.statement_timeout_ms)) return sql::CONNECTION_FAILURE~;
 	}
 	if (settings.idle_in_transaction_timeout_ms > 0)
 	{
 		if (text.len() > 0) text.append_string(" ");
-		text.appendf("-c idle_in_transaction_session_timeout=%d", settings.idle_in_transaction_timeout_ms)!;
+		if (catch text.appendf("-c idle_in_transaction_session_timeout=%d", settings.idle_in_transaction_timeout_ms)) return sql::CONNECTION_FAILURE~;
 	}
 	if (settings.timezone.len > 0)
 	{
 		if (text.len() > 0) text.append_string(" ");
-		text.appendf("-c timezone=%s", settings.timezone)!;
+		if (catch text.appendf("-c timezone=%s", settings.timezone)) return sql::CONNECTION_FAILURE~;
 	}
 	if (text.len() == 0)
 	{
-		text.free();
 		return null;
 	}
-	defer text.free();
 	return text.str_view().zstr_copy(mem);
 }
 
@@ -266,9 +265,15 @@ fn void? wait_for_socket(PGconn conn, bool writable, Clock started, Duration tim
 		{
 			DString text;
 			text.init(mem, 64);
-			text.appendf("the database did not answer within %d ms", (long)(timeout / time::MS))!;
-			note_failure(text.str_view());
-			text.free();
+			defer text.free();
+			if (catch text.appendf("the database did not answer within %d ms", (long)(timeout / time::MS)))
+			{
+				note_failure("the database did not answer within the connect timeout");
+			}
+			else
+			{
+				note_failure(text.str_view());
+			}
 			return CONNECT_TIMED_OUT~;
 		}
 

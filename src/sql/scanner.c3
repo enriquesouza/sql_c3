@@ -122,7 +122,9 @@ fn void? convert_number(Allocator allocator, String raw, bool is_null, any dest)
 		return;
 	}
 	if (!is_decimal_integer(raw)) return PARSE_ERROR~;
-	store{Num}(allocator, string::to_integer{Num}(raw) ?? PARSE_ERROR~!, false, dest)!;
+	Num? parsed = string::to_integer{Num}(raw);
+	if (catch parsed) return PARSE_ERROR~;
+	return store{Num}(allocator, parsed, false, dest);
 }
 
 // Same as `convert_number`, for `float` and `double`.
@@ -135,9 +137,13 @@ fn void? convert_float(Allocator allocator, String raw, bool is_null, any dest) 
 		return;
 	}
 	$if Flt == double:
-		store{double}(allocator, raw.to_double() ?? PARSE_ERROR~!, false, dest)!;
+		double? parsed = raw.to_double();
+		if (catch parsed) return PARSE_ERROR~;
+		return store{double}(allocator, parsed, false, dest);
 	$else
-		store{float}(allocator, raw.to_float() ?? PARSE_ERROR~!, false, dest)!;
+		float? parsed = raw.to_float();
+		if (catch parsed) return PARSE_ERROR~;
+		return store{float}(allocator, parsed, false, dest);
 	$endif
 }
 
@@ -174,7 +180,11 @@ fn void? convert_array(Allocator allocator, String raw, bool is_null, any dest) 
 		return;
 	}
 	Ar[] parsed = parse_array_in{Ar}(allocator, raw)!;
-	store{Ar[]}(allocator, parsed, false, dest)!;
+	if (catch err = store{Ar[]}(allocator, parsed, false, dest))
+	{
+		if (parsed.ptr != null) release_array{Ar}(allocator, parsed, parsed.len);
+		return err~;
+	}
 }
 
 // True when `t` is `Ty` itself, or a pointer to `Ty`, and no other type.
@@ -323,17 +333,31 @@ fn void? convert_value_in(Allocator allocator, String raw, bool is_null, any des
 		return;
 	}
 
+	bool allocated = false;
 	if (is_pointer)
 	{
 		// A null pointer receives a new, zeroed value; a pointer to a value
 		// has it filled in.
 		void** slot = dest.ptr;
-		if (*slot == null) *slot = alloc::calloc(allocator, t.inner.size);
+		if (*slot == null)
+		{
+			*slot = alloc::calloc(allocator, t.inner.size);
+			allocated = true;
+		}
 		scannable = (Scannable)any_make(*slot, t.inner);
 	}
 	ZString copy = raw.zstr_copy(allocator);
 	defer alloc::free(allocator, copy);
-	scannable.decode(copy)!;
+	if (catch err = scannable.decode(copy))
+	{
+		if (allocated)
+		{
+			void** slot = dest.ptr;
+			alloc::free(allocator, *slot);
+			*slot = null;
+		}
+		return err~;
+	}
 }
 
 <*
