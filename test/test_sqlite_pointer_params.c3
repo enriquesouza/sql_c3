@@ -19,9 +19,9 @@ fn void test_sqlite_pointer_parameters_bind_the_value_they_point_to() @test
 		defer conn.close();
 
 		String note = "a note";
-		String* noNote = null;
+		String* no_note = null;
 		long whole = 42;
-		PointedRow row = sql::query_row_in{PointedRow}(tmem, conn, `SELECT ? AS note, ? AS missing, ? AS whole`, &note, noNote, &whole)!!;
+		PointedRow row = sql::query_row_in{PointedRow}(tmem, conn, `SELECT ? AS note, ? AS missing, ? AS whole`, &note, no_note, &whole)!!;
 
 		assert(row.note == "a note", "A String* parameter binds the text it points to, and not its address");
 		assert(row.missing == null, "A null String* parameter binds NULL");

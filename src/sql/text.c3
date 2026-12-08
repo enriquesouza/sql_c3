@@ -485,6 +485,7 @@ fn Ar[]? parse_array_policy_in(Allocator allocator, String raw, bool lenient) <A
 // @return? PARSE_ERROR : "The element is not an `Ar`, or is NULL and the policy is strict"
 fn sz? check_array_element(Allocator allocator, String s, sz at, bool lenient) <Ar>
 {
+	(void)allocator;
 	sz start;
 	bool quoted;
 	sz end = find_array_element(s, at, &start, &quoted)!;
@@ -551,6 +552,7 @@ fn sz? read_array_element(Allocator allocator, String s, sz at, Ar* out, bool le
 // the array itself, to `allocator`, which they were taken from.
 fn void release_array(Allocator allocator, Ar[] out, sz count) <Ar>
 {
+	(void)count;
 	$if Ar == String:
 		for (sz k = 0; k < count; k++)
 		{
@@ -572,6 +574,7 @@ fn void release_array(Allocator allocator, Ar[] out, sz count) <Ar>
 // released at once.
 fn void? convert_element(Allocator allocator, Ar* out, String element) <Ar>
 {
+	(void)allocator;
 	$if Ar == String:
 		// Not used: the elements of an array of strings are copied by
 		// `read_array_element`. The branch keeps the group of `Ar` valid.

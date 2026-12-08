@@ -54,6 +54,7 @@ fn void register_postgres() @init @private
 
 fn sql::Connection? Postgres.open(&self, String connection_string) @dynamic
 {
+	(void)self;
 	// The connection is made by `open_pg_connection`: bounded by the deadline
 	// of the settings, and with the session settings in its startup message,
 	// so they hold from the first statement of the connection. The pool
@@ -448,6 +449,7 @@ fn bool PostgresResult.next(&self) @dynamic
 *>
 fn void? PostgresResult.finished(&self) @dynamic
 {
+	(void)self;
 	return;
 }
 

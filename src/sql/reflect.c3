@@ -445,6 +445,7 @@ fn void? read_field_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 // freed to the scan allocator.
 fn void? read_jsonb_in(Allocator allocator, sql::Result res, sz column, FieldType* field) <FieldType>
 {
+	(void)allocator;
 	bool is_null = false;
 	String raw = column_of(res, column, &is_null);
 	if (is_null)
@@ -456,7 +457,7 @@ fn void? read_jsonb_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 		$endif
 		return;
 	}
-	*field = json_c3::fromJson{FieldType}(raw) ?? PARSE_ERROR~!;
+	*field = json_c3::from_json{FieldType}(raw) ?? PARSE_ERROR~!;
 }
 
 // ---------------------------------------------------------------------------
@@ -966,6 +967,8 @@ fn Row? query_row(sql::Connection conn, String command, args...) <Row>
 // left alone. An array of strings has its elements released before it.
 fn void release_value(Allocator allocator, Inner* value) <Inner>
 {
+	(void)allocator;
+	(void)value;
 	$if Inner == String:
 		alloc::free(allocator, value.ptr);
 	$else

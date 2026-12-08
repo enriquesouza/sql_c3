@@ -27,36 +27,36 @@ fn void test_a_pointer_parameter_is_the_value_it_points_to() @test
 	assert(the_type_of_the_first_argument(&note) == String*::typeid, "A pointer argument reaches the driver as a pointer, which is why it has to be followed");
 	assert(the_type_of_the_first_argument(whole) == long::typeid, "And a value argument reaches it as its value");
 
-	any noteValue = the_value_of_the_first_argument(&note);
-	any priceValue = the_value_of_the_first_argument(&price);
-	any wholeValue = the_value_of_the_first_argument(&whole);
+	any note_value = the_value_of_the_first_argument(&note);
+	any price_value = the_value_of_the_first_argument(&price);
+	any whole_value = the_value_of_the_first_argument(&whole);
 
-	assert(noteValue.type == String::typeid, "A String* parameter is a String");
-	assert(noteValue.ptr == &note, "And it is the string itself, and not the pointer");
-	assert(*(String*)noteValue.ptr == note, "The text of the value is the text of the variable");
-	assert(priceValue.type == double::typeid && priceValue.ptr == &price, "A double* parameter is the double itself");
-	assert(wholeValue.type == long::typeid && wholeValue.ptr == &whole, "A long* parameter is the long itself");
+	assert(note_value.type == String::typeid, "A String* parameter is a String");
+	assert(note_value.ptr == &note, "And it is the string itself, and not the pointer");
+	assert(*(String*)note_value.ptr == note, "The text of the value is the text of the variable");
+	assert(price_value.type == double::typeid && price_value.ptr == &price, "A double* parameter is the double itself");
+	assert(whole_value.type == long::typeid && whole_value.ptr == &whole, "A long* parameter is the long itself");
 }
 
 fn void test_a_null_pointer_parameter_is_a_sql_null() @test
 {
-	String* noNote = null;
-	double* noPrice = null;
+	String* no_note = null;
+	double* no_price = null;
 
-	any noteValue = the_value_of_the_first_argument(noNote);
-	any priceValue = the_value_of_the_first_argument(noPrice);
+	any note_value = the_value_of_the_first_argument(no_note);
+	any price_value = the_value_of_the_first_argument(no_price);
 
-	assert(sql::param_is_null(noteValue), "A null String* is a NULL parameter");
-	assert(sql::param_is_null(priceValue), "A null double* is a NULL parameter");
+	assert(sql::param_is_null(note_value), "A null String* is a NULL parameter");
+	assert(sql::param_is_null(price_value), "A null double* is a NULL parameter");
 }
 
 fn void test_a_value_parameter_is_answered_as_it_came() @test
 {
 	long whole = 42;
 
-	any wholeValue = the_value_of_the_first_argument(whole);
+	any whole_value = the_value_of_the_first_argument(whole);
 
-	assert(wholeValue.type == long::typeid && *(long*)wholeValue.ptr == 42, "A value parameter is not a pointer, and keeps its value");
+	assert(whole_value.type == long::typeid && *(long*)whole_value.ptr == 42, "A value parameter is not a pointer, and keeps its value");
 }
 
 fn void test_a_zero_ended_text_is_answered_as_it_came() @test
@@ -77,14 +77,14 @@ fn void test_a_pointer_to_a_pointer_is_followed_to_its_value() @test
 {
 	String note = "a note";
 	String* pointer = &note;
-	String** pointerToPointer = &pointer;
+	String** pointer_to_pointer = &pointer;
 
-	any value = the_value_of_the_first_argument(pointerToPointer);
+	any value = the_value_of_the_first_argument(pointer_to_pointer);
 
 	assert(value.type == String::typeid && value.ptr == &note, "A String** is followed to the string");
 
 	pointer = null;
-	any noValue = the_value_of_the_first_argument(pointerToPointer);
+	any no_value = the_value_of_the_first_argument(pointer_to_pointer);
 
-	assert(sql::param_is_null(noValue), "And to NULL when the pointer it points to is null");
+	assert(sql::param_is_null(no_value), "And to NULL when the pointer it points to is null");
 }

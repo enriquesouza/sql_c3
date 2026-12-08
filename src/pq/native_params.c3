@@ -113,18 +113,18 @@ fn sz element_size_of(typeid element)
 // count, dimension and length of the binary formats.
 fn void append_unit(List{char}* bytes, uint unit)
 {
-	for (int bitIndex = 24; bitIndex >= 0; bitIndex -= 8)
+	for (int bit_index = 24; bit_index >= 0; bit_index -= 8)
 	{
-		bytes.push((char)((unit >> bitIndex) & 0xff));
+		bytes.push((char)((unit >> bit_index) & 0xff));
 	}
 }
 
 // Appends a signed 64-bit number, network byte order.
 fn void append_int64(List{char}* bytes, long number)
 {
-	for (int bitIndex = 56; bitIndex >= 0; bitIndex -= 8)
+	for (int bit_index = 56; bit_index >= 0; bit_index -= 8)
 	{
-		bytes.push((char)((number >> bitIndex) & 0xff));
+		bytes.push((char)((number >> bit_index) & 0xff));
 	}
 }
 
@@ -132,18 +132,18 @@ fn void append_int64(List{char}* bytes, long number)
 fn void append_double(List{char}* bytes, double number)
 {
 	ulong bits = bitcast(number, ulong);
-	for (int bitIndex = 56; bitIndex >= 0; bitIndex -= 8)
+	for (int bit_index = 56; bit_index >= 0; bit_index -= 8)
 	{
-		bytes.push((char)((bits >> bitIndex) & 0xff));
+		bytes.push((char)((bits >> bit_index) & 0xff));
 	}
 }
 
 // Appends the bytes of the value at `slot`.
 fn void append_bytes(List{char}* bytes, char* slot, sz count)
 {
-	for (sz byteIndex = 0; byteIndex < count; byteIndex++)
+	for (sz byte_index = 0; byte_index < count; byte_index++)
 	{
-		bytes.push(slot[byteIndex]);
+		bytes.push(slot[byte_index]);
 	}
 }
 
@@ -183,16 +183,16 @@ fn void append_element(List{char}* bytes, typeid element, char* slot)
 // Appends the binary format of a one-dimensional array: the header of twenty
 // bytes (the count of dimensions, no offset, the Oid of the ELEMENT type, the
 // length and the lower bound of the one dimension), then every element.
-fn void append_array(List{char}* bytes, Oid elementOid, typeid element, sz count, char* firstSlot)
+fn void append_array(List{char}* bytes, Oid element_oid, typeid element, sz count, char* first_slot)
 {
 	append_unit(bytes, 1);
 	append_unit(bytes, 0);
-	append_unit(bytes, (uint)elementOid);
+	append_unit(bytes, (uint)element_oid);
 	append_unit(bytes, (uint)count);
 	append_unit(bytes, 1);
-	for (sz elementIndex = 0; elementIndex < count; elementIndex++)
+	for (sz element_index = 0; element_index < count; element_index++)
 	{
-		append_element(bytes, element, firstSlot + elementIndex * element.size);
+		append_element(bytes, element, first_slot + element_index * element.size);
 	}
 }
 
@@ -265,20 +265,20 @@ fn void encode_native(NativeParam* param, Allocator allocator, typeid t, void* v
 	{
 		typeid element = array_element_of(t);
 		sz count;
-		char* firstSlot;
+		char* first_slot;
 		if (t.kind == TypeKind.SLICE)
 		{
 			SliceLayout slice = *(SliceLayout*)value;
 			count = slice.len;
-			firstSlot = (char*)slice.ptr;
+			first_slot = (char*)slice.ptr;
 		}
 		else
 		{
 			ListLayout list = *(ListLayout*)value;
 			count = list.size;
-			firstSlot = (char*)list.entries;
+			first_slot = (char*)list.entries;
 		}
-		append_array(&bytes, element_oid_of(element), element, count, firstSlot);
+		append_array(&bytes, element_oid_of(element), element, count, first_slot);
 	}
 	param.oid = native_oid_of(t);
 	param.format = PARAM_FORMAT_BINARY;
@@ -320,18 +320,18 @@ fn bool argument_list_holds_a_native(args...)
 // @return? sql::PARAM_BINDING_FAILED : "A text parameter holds a zero byte"
 fn PGresult? PostgresConnection.bind_native_and_exec(&self, String command, args...)
 {
-	sz argumentCount = args.len;
-	NativeParam[] params = alloc::new_array(mem, NativeParam, argumentCount);
+	sz argument_count = args.len;
+	NativeParam[] params = alloc::new_array(mem, NativeParam, argument_count);
 	defer
 	{
 		foreach (&param : params) param.bytes.free();
 		mem::free(params.ptr);
 	}
 
-	Oid[] types = alloc::new_array(mem, Oid, argumentCount);
-	CInt[] lengths = alloc::new_array(mem, CInt, argumentCount);
-	CInt[] formats = alloc::new_array(mem, CInt, argumentCount);
-	ZString[] values = alloc::new_array(mem, ZString, argumentCount);
+	Oid[] types = alloc::new_array(mem, Oid, argument_count);
+	CInt[] lengths = alloc::new_array(mem, CInt, argument_count);
+	CInt[] formats = alloc::new_array(mem, CInt, argument_count);
+	ZString[] values = alloc::new_array(mem, ZString, argument_count);
 	defer
 	{
 		mem::free(types.ptr);
@@ -376,9 +376,9 @@ fn PGresult? PostgresConnection.bind_native_and_exec(&self, String command, args
 		}
 	}
 
-	ZString commandCopy = command.zstr_copy(mem);
-	defer mem::free(commandCopy);
-	PGresult res = pq::exec_params(self.conn, commandCopy, (CInt)argumentCount, types.ptr,
+	ZString command_copy = command.zstr_copy(mem);
+	defer mem::free(command_copy);
+	PGresult res = pq::exec_params(self.conn, command_copy, (CInt)argument_count, types.ptr,
 	                               values.ptr, lengths.ptr, formats.ptr, 0);
 	return self.checked_result(res);
 }

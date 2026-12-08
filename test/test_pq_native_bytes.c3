@@ -59,18 +59,18 @@ fn void test_the_encoder_reads_the_value_the_any_points_at() @test
 	{
 		DateTime stamp = datetime::from_time((Time)1709209845123456);
 		double price = 3.5;
-		any stampArgument = &stamp;
-		any priceArgument = &price;
-		sql_pq::NativeParam stampParam;
-		sql_pq::encode_native(&stampParam, tmem, stampArgument.type, stampArgument.ptr);
-		sql_pq::NativeParam priceParam;
-		sql_pq::encode_native(&priceParam, tmem, priceArgument.type, priceArgument.ptr);
+		any stamp_argument = &stamp;
+		any price_argument = &price;
+		sql_pq::NativeParam stamp_param;
+		sql_pq::encode_native(&stamp_param, tmem, stamp_argument.type, stamp_argument.ptr);
+		sql_pq::NativeParam price_param;
+		sql_pq::encode_native(&price_param, tmem, price_argument.type, price_argument.ptr);
 		long decoded = 0;
-		foreach (byte : stampParam.bytes.array_view()) decoded = (decoded << 8) | (long)(byte & 0xff);
-		char[] priceBytes = priceParam.bytes.array_view();
+		foreach (byte : stamp_param.bytes.array_view()) decoded = (decoded << 8) | (long)(byte & 0xff);
+		char[] price_bytes = price_param.bytes.array_view();
 		assert(decoded == 1709209845123456 - 946684800000000, "the encoder reads the instant the any points at");
-		assert(priceBytes.len == 8 && priceBytes[0] == 0x40 && priceBytes[1] == 0x0c, "the encoder reads the real number the any points at");
-		stampParam.bytes.free();
-		priceParam.bytes.free();
+		assert(price_bytes.len == 8 && price_bytes[0] == 0x40 && price_bytes[1] == 0x0c, "the encoder reads the real number the any points at");
+		stamp_param.bytes.free();
+		price_param.bytes.free();
 	};
 }

@@ -83,11 +83,11 @@ fn void test_a_null_pointer_parameter_binds_null_beside_a_pointed_one() @test
 		defer conn.close();
 
 		String note = "kept";
-		String* noNote = null;
+		String* no_note = null;
 		long whole = 7;
 		AbsentRow row = sql::query_row_in{AbsentRow}(tmem, conn,
 			`SELECT $1::text AS note, $2::text AS missing, $3::bigint AS whole`,
-			&note, noNote, &whole)!!;
+			&note, no_note, &whole)!!;
 
 		assert(row.note == "kept", "The pointed text is bound");
 		assert(row.missing == null, "A null pointer beside a pointed one is a SQL NULL");
@@ -111,9 +111,9 @@ fn void test_pointer_parameters_write_the_nullable_columns() @test
 
 		String note = "kept";
 		double price = 2.5;
-		String* noNote = null;
-		double* noPrice = null;
-		(void)conn.exec(`INSERT INTO sql_c3_pointed VALUES (1, $1, $2), (2, $3, $4)`, &note, &price, noNote, noPrice)!!;
+		String* no_note = null;
+		double* no_price = null;
+		(void)conn.exec(`INSERT INTO sql_c3_pointed VALUES (1, $1, $2), (2, $3, $4)`, &note, &price, no_note, no_price)!!;
 
 		NullableRow kept = sql::query_row_in{NullableRow}(tmem, conn, `SELECT note, price FROM sql_c3_pointed WHERE id = 1`)!!;
 		NullableRow absent = sql::query_row_in{NullableRow}(tmem, conn, `SELECT note, price FROM sql_c3_pointed WHERE id = 2`)!!;

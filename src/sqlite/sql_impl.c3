@@ -135,6 +135,7 @@ fn void register_sqlite() @init @private
 
 fn sql::Connection? SqliteDriver.open(&self, String connection_string) @dynamic
 {
+	(void)self;
 	SqliteHandle handle;
 	ZString connect_text = connection_string.zstr_copy(mem);
 	defer mem::free(connect_text);
@@ -157,6 +158,7 @@ fn sql::Connection? SqliteDriver.open(&self, String connection_string) @dynamic
 
 fn void? SqliteConnection.ping(&self) @dynamic
 {
+	(void)self;
 	// SQLite runs in the process, without a server to reach. An open handle
 	// is a working connection, so there is nothing to check.
 	return;
@@ -366,6 +368,9 @@ fn sz? SqliteConnection.exec(&self, String command, args...) @dynamic
 // Callback of sqlite3_exec that only notes that the command returned a row.
 fn sqlite3::SqliteResult note_rows(void* context, CInt num_columns, ZString* result, ZString* col_names)
 {
+	(void)num_columns;
+	(void)result;
+	(void)col_names;
 	*(bool*)context = true;
 	return sqlite3::SqliteResult.OK;
 }
@@ -533,6 +538,7 @@ fn bool SqliteResult.column_is_null(&self, sz fieldnum) @dynamic
 // the size of the answer is not known upfront, and whoever asks gets zeros.
 fn sql::AnswerSize SqliteResult.answer_size(&self) @dynamic
 {
+	(void)self;
 	sql::AnswerSize none = { .rows = 0, .bytes = 0 };
 	return none;
 }
