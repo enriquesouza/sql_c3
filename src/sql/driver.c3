@@ -8,7 +8,7 @@ DriverRegistry* registry @private;
 
 <*
 	Called from the driver implementation to be registered under `driver_id`.
-	@param driver_id : "The id of the driver it wants to use; the text must outlive the registry — the drivers register with a constant literal"
+	@param driver_id : "The id of the driver it wants to use; the registry copies the id"
 	@param driver : "The driver object; it must conform to the Driver interface"
 *>
 fn void register_driver(String driver_id, Driver driver)
