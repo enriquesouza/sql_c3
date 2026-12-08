@@ -595,7 +595,7 @@ fn int try_parsers(String text)
 
 	bool has_tz = false;
 	int tz = 0;
-	DateTime? timestamp = sql::parse_timestamp{int}(text, &has_tz, &tz);
+	DateTime? timestamp = sql::parse_timestamp(text, &has_tz, &tz);
 	if (try t = timestamp)
 	{
 		produced++;

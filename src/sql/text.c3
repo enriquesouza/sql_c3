@@ -14,7 +14,7 @@ import std::time::datetime;
 
 // Reads a decimal integer of min_digits to max_digits digits, starting at *i.
 // Answers false, and leaves *i alone, when there are fewer than min_digits.
-fn bool read_int(String s, sz* i, int min_digits, int max_digits, int* out) <Ts>
+fn bool read_int(String s, sz* i, int min_digits, int max_digits, int* out)
 {
 	sz start = *i;
 	sz end = start;
@@ -141,7 +141,7 @@ fn int days_in_month(int year, int month)
 	@return "The calendar fields of the date and time, as written"
 	@return? PARSE_ERROR : "The text is not a date or a timestamp"
 *>
-fn DateTime? parse_timestamp(String s, bool* has_tz, int* tz_seconds) <Ts>
+fn DateTime? parse_timestamp(String s, bool* has_tz, int* tz_seconds)
 {
 	*has_tz = false;
 	*tz_seconds = 0;
@@ -599,12 +599,12 @@ fn void? convert_element(Allocator allocator, Ar* out, String element) <Ar>
 						$if Ar == DateTime:
 							bool has_tz = false;
 							int tz = 0;
-							*out = parse_timestamp{int}(element, &has_tz, &tz)!;
+							*out = parse_timestamp(element, &has_tz, &tz)!;
 						$else
 							$if Ar == TzDateTime:
 								bool has_tz = false;
 								int tz = 0;
-								*out = (parse_timestamp{int}(element, &has_tz, &tz)!).with_gmt_offset(tz);
+								*out = (parse_timestamp(element, &has_tz, &tz)!).with_gmt_offset(tz);
 							$else
 								$if Ar::kind == TypeKind.STRUCT || Ar::kind == TypeKind.UNION
 										|| Ar::kind == TypeKind.TYPEDEF || Ar::kind == TypeKind.ENUM:

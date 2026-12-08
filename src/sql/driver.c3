@@ -1,19 +1,14 @@
 module sql;
 
 import std::collections::map;
-import std::collections::list;
 
 alias DriverRegistry = HashMap{String, Driver};
 
 DriverRegistry* registry @private;
 
-// Same drivers as `registry`, in registration order. The map has no iteration,
-// and this list is what `deallocate_drivers` walks at shutdown.
-List{Driver} registered @private;
-
 <*
 	Called from the driver implementation to be registered under `driver_id`.
-	@param driver_id : "The id of the driver it wants to use"
+	@param driver_id : "The id of the driver it wants to use; the text must outlive the registry — the drivers register with a constant literal"
 	@param driver : "The driver object; it must conform to the Driver interface"
 *>
 fn void register_driver(String driver_id, Driver driver)
@@ -22,20 +17,17 @@ fn void register_driver(String driver_id, Driver driver)
 	{
 		registry = mem::new(DriverRegistry);
 		registry.init(mem);
-		registered.init(mem);
 	}
 	registry.set(driver_id, driver);
-	registered.push(driver);
 }
 
 fn void deallocate_drivers() @finalizer @private
 {
 	if (registry == null) return;
-	foreach (driver : registered)
+	foreach (registry_entry : registry.iter())
 	{
-		driver.free();
+		registry_entry.value.free();
 	}
-	registered.free();
 	registry.free();
 	mem::free(registry);
 	registry = null;
