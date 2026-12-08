@@ -18,7 +18,7 @@ fn bool read_int(String s, sz* i, int min_digits, int max_digits, int* out) <Ts>
 {
 	sz start = *i;
 	sz end = start;
-	while (end < s.len && end - start < max_digits && s[end] >= '0' && s[end] <= '9') end++;
+	while (end < s.len && end - start < max_digits && s[end].is_digit()) end++;
 	if (end - start < min_digits) return false;
 	int value = 0;
 	for (sz k = start; k < end; k++) value = value * 10 + (int)(s[k] - '0');
@@ -39,7 +39,7 @@ fn bool is_decimal_integer(String text)
 	if (i >= text.len) return false;
 	while (i < text.len)
 	{
-		if (text[i] < '0' || text[i] > '9') return false;
+		if (!text[i].is_digit()) return false;
 		i++;
 	}
 	return true;
@@ -76,7 +76,7 @@ fn long to_long_saturating(String text, bool* parsed)
 		negative = text[i] == '-';
 		i++;
 	}
-	if (i >= text.len || text[i] < '0' || text[i] > '9') return 0;
+	if (i >= text.len || !text[i].is_digit()) return 0;
 
 	// The greatest magnitude the sign allows: the greatest long for a
 	// positive number, and one more for a negative one, whose smallest
@@ -89,7 +89,7 @@ fn long to_long_saturating(String text, bool* parsed)
 	// fits. A value past the bound stops growing: the read saturates, like
 	// `strtoll` clamps at LONG_MAX and LONG_MIN.
 	ulong value = 0;
-	while (i < text.len && text[i] >= '0' && text[i] <= '9')
+	while (i < text.len && text[i].is_digit())
 	{
 		ulong digit = (ulong)(text[i] - '0');
 		if (value > cutoff || (value == cutoff && digit > (ulong)cutlim))
@@ -190,7 +190,7 @@ fn DateTime? parse_timestamp(String s, bool* has_tz, int* tz_seconds) <Ts>
 		{
 			i++;
 			sz digits = 0;
-			while (i < s.len && digits < 6 && s[i] >= '0' && s[i] <= '9')
+			while (i < s.len && digits < 6 && s[i].is_digit())
 			{
 				usec = usec * 10 + (int)(s[i] - '0');
 				i++;
@@ -204,7 +204,7 @@ fn DateTime? parse_timestamp(String s, bool* has_tz, int* tz_seconds) <Ts>
 				digits++;
 			}
 			// Digits beyond the microseconds are dropped.
-			while (i < s.len && s[i] >= '0' && s[i] <= '9') i++;
+			while (i < s.len && s[i].is_digit()) i++;
 		}
 	}
 
@@ -331,12 +331,12 @@ fn sz unescape_element(String text, char[] out) <Ar>
 			if (c == 'n') c = '\n';
 			if (c == 'r') c = '\r';
 			if (c == 't') c = '\t';
-			if (c >= '0' && c <= '7')
+			if (c.is_odigit())
 			{
 				// An octal number of one to three digits: the byte itself.
 				int value = (int)c - '0';
 				sz digits = 1;
-				while (digits < 3 && i + 1 < text.len && text[i + 1] >= '0' && text[i + 1] <= '7')
+				while (digits < 3 && i + 1 < text.len && text[i + 1].is_odigit())
 				{
 					i++;
 					value = value * 8 + (int)(text[i] - '0');

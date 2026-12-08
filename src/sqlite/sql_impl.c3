@@ -223,13 +223,10 @@ fn void? SqliteConnection.bind_parameters(&self, SqliteStmt stmt, args...)
 			if (catch text.appendf("%s", value)) return sql::PARAM_BINDING_FAILED~;
 			// The text reaches SQLite ended by a NUL: a zero byte inside it
 			// would cut it short, without anyone noticing.
-			foreach (c : text.str_view())
+			if (text.str_view().contains_char('\0'))
 			{
-				if (c == 0)
-				{
-					self.set_last_error();
-					return sql::PARAM_BINDING_FAILED~;
-				}
+				self.set_last_error();
+				return sql::PARAM_BINDING_FAILED~;
 			}
 			// -1: the text ends at its NUL. Every parameter is sent as text.
 			ret = sqlite3::bind_text(stmt, (CInt)idx + 1, text.zstr_view(), -1, sqlite_transient());

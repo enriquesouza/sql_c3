@@ -364,10 +364,7 @@ fn PGresult? PostgresConnection.bind_native_and_exec(&self, String command, args
 			text.init(mem);
 			defer text.free();
 			if (catch text.appendf("%s", value)) return sql::PARAM_BINDING_FAILED~;
-			foreach (byte : text.str_view())
-			{
-				if (byte == 0) return sql::PARAM_BINDING_FAILED~;
-			}
+			if (text.str_view().contains_char('\0')) return sql::PARAM_BINDING_FAILED~;
 			encode_text(&params[index], mem, text.str_view());
 			types[index] = (Oid)0;
 			formats[index] = PARAM_FORMAT_TEXT;

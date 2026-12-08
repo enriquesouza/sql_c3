@@ -407,13 +407,10 @@ fn MysqlParams? bind_parameters(MysqlStmt stmt, args...)
 			// A text parameter reaches the client library as a zero-ended
 			// string: a zero byte inside it would cut it short, without anyone
 			// noticing. The parameter is refused instead.
-			foreach (c : text.str_view())
+			if (text.str_view().contains_char('\0'))
 			{
-				if (c == 0)
-				{
-					free_parameters(binds.ptr, texts, nulls);
-					return sql::PARAM_BINDING_FAILED~;
-				}
+				free_parameters(binds.ptr, texts, nulls);
+				return sql::PARAM_BINDING_FAILED~;
 			}
 
 			// The text is copied, since it has to outlive the call that

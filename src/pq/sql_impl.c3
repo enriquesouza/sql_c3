@@ -254,10 +254,7 @@ fn PGresult? PostgresConnection.bind_parameters_and_exec(&self, String command, 
 
 		// A text parameter reaches libpq as a zero-ended string: a zero byte
 		// inside it would cut it short, without anyone noticing.
-		foreach (c : texts[idx].str_view())
-		{
-			if (c == 0) return sql::PARAM_BINDING_FAILED~;
-		}
+		if (texts[idx].str_view().contains_char('\0')) return sql::PARAM_BINDING_FAILED~;
 		param_values[idx] = texts[idx].zstr_view();
 	}
 
@@ -398,16 +395,7 @@ fn int PostgresResult.column_index(&self, String name) @dynamic
 	// a name wins, in both cases.
 	if (name.len == 0) return -1;
 
-	bool quoted = false;
-	foreach (c : name)
-	{
-		if (c == '"')
-		{
-			quoted = true;
-			break;
-		}
-	}
-	if (quoted)
+	if (name.contains_char('"'))
 	{
 		// The quotes come off: one at each end, if they stand there. What is
 		// between them is the name of the column, letter for letter.

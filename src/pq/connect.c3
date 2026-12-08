@@ -15,6 +15,7 @@ module sql_pq @feat(!NO_PQ);
 
 import pq;
 import sql;
+import std::math;
 import std::net::os;
 import std::thread;
 import std::time;
@@ -26,13 +27,6 @@ excuse CONNECT_TIMED_OUT;
 // How long one connect may take unless the program says otherwise.
 const Duration DEFAULT_CONNECT_TIMEOUT = 15 * time::SEC;
 
-// <*
-// 	What every connection is given when it is made.
-//
-// 	Change it once, when the program starts, before any connection is opened:
-// 	the pool and `sql::open` read it on every connect, and it is not
-// 	synchronized.
-// *>
 struct ConnectSettings
 {
 	// How long one connect may take before it is given up.
@@ -89,7 +83,7 @@ sz last_failure_len = 0;
 
 fn void note_failure(String text)
 {
-	last_failure_len = text.len < LAST_FAILURE_SIZE ? text.len : LAST_FAILURE_SIZE;
+	last_failure_len = math::min(text.len, LAST_FAILURE_SIZE);
 	mem::copy(&last_failure_buffer, text.ptr, last_failure_len);
 }
 

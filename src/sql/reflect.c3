@@ -719,8 +719,12 @@ fn String[] repeated_fields() <Row>
 	defer columns.free();
 	@collect_columns(Row, &columns);
 
-	String[] names = {};
-	sz count = 0;
+	// The names are listed in a `List` on `mem`, whose backing array is
+	// handed out as the answer: the caller releases it as it releases any
+	// array, which is why the list is not freed here. Nothing is reserved
+	// up front, so a row that repeats nothing allocates nothing.
+	List{String} names;
+	names.init(mem, 0);
 	for (sz i = 0; i < columns.len(); i++)
 	{
 		// A name that an earlier field reads already is a repeat. It goes in
@@ -735,28 +739,11 @@ fn String[] repeated_fields() <Row>
 			}
 		}
 		if (!earlier) continue;
-
-		bool listed = false;
-		for (sz k = 0; k < count; k++)
-		{
-			if (names[k] == columns[i])
-			{
-				listed = true;
-				break;
-			}
-		}
-		if (listed) continue;
-
-		String[] grown = mem::new_array(String, count + 1);
-		mem::copy(grown.ptr, names.ptr, count * String::size);
-		grown[count] = columns[i].copy(mem);
-		mem::free(names.ptr);
-		names = grown;
-		count++;
+		if (names.contains(columns[i])) continue;
+		names.push(columns[i].copy(mem));
 	}
-	return names;
+	return names.array_view();
 }
-
 
 <*
 	Runs a command and answers every row of its result as a `Row`, with the
