@@ -1,6 +1,7 @@
 module sql;
 
 import std::collections::list;
+import std::collections::maybe;
 import std::collections::object;
 import std::time;
 import json_c3;
@@ -50,6 +51,11 @@ macro bool may_scan($Ty) @const
 			var $Elem = $Ty::generic_args[0];
 			return may_scan($Elem);
 		$endif
+		$if $Ty::is_generic(Maybe):
+			// A nullable column, as a Maybe of a type that can be scanned.
+			var $Elem = $Ty::generic_args[0];
+			return may_scan($Elem);
+		$endif
 	$endif
 	$switch $Ty::kind:
 		$case SIGNED_INT:
@@ -92,6 +98,9 @@ macro bool holds_many($Ty) @const
 		return true;
 	$endif
 	$if $Ty::kind == TypeKind.STRUCT:
+		$if $Ty::is_generic(Maybe):
+			return holds_many($Ty::generic_args[0]);
+		$endif
 		return $Ty::is_generic(List);
 	$endif
 	return false;
@@ -107,6 +116,9 @@ macro bool holds_fields($Ty) @const
 {
 	$if $Ty::kind == TypeKind.STRUCT &&& $Ty != DateTime &&& $Ty != TzDateTime:
 		$if $Ty::is_generic(List):
+			return false;
+		$endif
+		$if $Ty::is_generic(Maybe):
 			return false;
 		$endif
 		return !has_decode($Ty);
@@ -427,6 +439,24 @@ fn void? read_value(Allocator allocator, sql::Result res, sz column, Single* val
 // The type parameter has a name of its own, for the reason `read_value` gives.
 fn void? read_field_in(Allocator allocator, sql::Result res, sz column, FieldType* field) <FieldType>
 {
+	$if FieldType::is_generic(Maybe):
+		var $Inner = FieldType::generic_args[0];
+		bool is_null = false;
+		String raw = column_of(res, column, &is_null);
+		if (is_null)
+		{
+			field.value = {};
+			field.has_value = false;
+			return;
+		}
+		$if holds_many($Inner):
+			read_many_in{$Inner}(allocator, res, column, &field.value)!;
+		$else
+			convert_value_in(allocator, raw, false, any_make(&field.value, $Inner::typeid))!;
+		$endif
+		field.has_value = true;
+		return;
+	$endif
 	$if holds_many(FieldType):
 		read_many_in{FieldType}(allocator, res, column, field)!;
 	$else
@@ -450,13 +480,25 @@ fn void? read_jsonb_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 	String raw = column_of(res, column, &is_null);
 	if (is_null)
 	{
-		$if FieldType::kind == TypeKind.POINTER:
-			*field = null;
+		$if FieldType::is_generic(Maybe):
+			*field = {};
 		$else
-			*field = (FieldType){};
+			$if FieldType::kind == TypeKind.POINTER:
+				*field = null;
+			$else
+				*field = (FieldType){};
+			$endif
 		$endif
 		return;
 	}
+	$if FieldType::is_generic(Maybe):
+		var $Doc = FieldType::generic_args[0];
+		$Doc? inner_parsed = json_c3::from_json{$Doc}(raw);
+		if (catch inner_parsed) return PARSE_ERROR~;
+		field.value = inner_parsed;
+		field.has_value = true;
+		return;
+	$endif
 	FieldType? parsed = json_c3::from_json{FieldType}(raw);
 	if (catch parsed) return PARSE_ERROR~;
 	*field = parsed;
@@ -1055,6 +1097,18 @@ fn void release_scanned_in(Allocator allocator, Val* value) <Val>
 // one.
 fn void release_field(Allocator allocator, Ty* value) <Ty>
 {
+	$if Ty::is_generic(Maybe):
+		var $Inner = Ty::generic_args[0];
+		if (value.has_value)
+		{
+			$if holds_many($Inner):
+				release_many_in{$Inner}(allocator, &value.value);
+			$else
+				release_value{$Inner}(allocator, &value.value);
+			$endif
+		}
+		return;
+	$endif
 	$if holds_fields(Ty):
 		// A struct inside the struct: its fields are released the same way.
 		release_scanned_in{Ty}(allocator, value);
