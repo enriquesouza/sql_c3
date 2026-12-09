@@ -305,6 +305,32 @@ fn void test_pool_doors_give_back_before_they_answer() @test
 		assert(block.len() == 3, "pool_collect_rows read 3 rows, and read %d", block.len());
 		assert(pool.conns_inuse.len() == 0, "pool_collect_rows should have given the connection back before it answered");
 
+		// The arena doors read the same rows into the allocator they are
+		// given, and give the connection back the same way.
+		@pool()
+		{
+			Total in_arena = sql::pool_query_row_in{Total}(tmem, pool, `SELECT count(*) AS total FROM sql_c3_parity`)!!;
+			assert(in_arena.total == 3, "pool_query_row_in read the row, and read %d", in_arena.total);
+			assert(pool.conns_inuse.len() == 0, "pool_query_row_in should have given the connection back before it answered");
+
+			List{Num}? in_rows_made = sql::pool_query_rows_in{Num}(tmem, pool, `SELECT x FROM sql_c3_parity ORDER BY x`);
+			if (catch err = in_rows_made)
+			{
+				assert(false, "pool_query_rows_in failed: %s", err);
+			}
+			List{Num} in_rows = in_rows_made;
+			assert(in_rows.allocator.ptr == tmem.ptr, "pool_query_rows_in should take the rows from the given allocator");
+			assert(in_rows.len() == 3, "pool_query_rows_in read 3 rows, and read %d", in_rows.len());
+			assert(in_rows[0].x == 1 && in_rows[2].x == 3, "The rows are in order");
+			assert(pool.conns_inuse.len() == 0, "pool_query_rows_in should have given the connection back before it answered");
+
+			if (try Num none = sql::pool_query_row_in{Num}(tmem, pool, `SELECT x FROM sql_c3_parity WHERE x > 10`))
+			{
+				assert(false, "pool_query_row_in should answer NOT_FOUND for an empty result");
+			}
+			assert(pool.conns_inuse.len() == 0, "pool_query_row_in should give the connection back when nothing is found");
+		};
+
 		// The connection is idle in the pool, ready for the next checkout.
 		assert(pool.conns_unused.len() == 1, "The connection should be idle in the pool");
 

@@ -673,6 +673,45 @@ fn Rows{Row}? pool_collect_rows(Pool* pool, String command, args...) <Row>
 	return collect_rows{Row}(conn, command, ...args);
 }
 
+<*
+	Runs `command` on a connection of `pool`, which is given back before this
+	answers, and reads its first row as a `Row`, taken from `allocator`.
+
+	This reads the row as `query_row_in` does: with an arena, the row, its
+	strings and its arrays go with the arena, and nothing is left to release.
+
+	@return "The first row of the result"
+	@return? NOT_FOUND : "The result has no row"
+	@return? COMMAND_FAILED, PARSE_ERROR, UNSUPPORTED_SCAN_TYPE : "The command failed, or the row could not be scanned"
+	@return? POOL_EXHAUSTED, UNKNOWN_DRIVER, CONNECTION_FAILURE : "No connection could be taken, or none could be opened"
+*>
+fn Row? pool_query_row_in(Allocator allocator, Pool* pool, String command, args...) <Row>
+{
+	Connection conn = pool.acquire()!;
+	defer (void)pool.release(conn);
+	return query_row_in{Row}(allocator, conn, command, ...args);
+}
+
+<*
+	Runs `command` on a connection of `pool`, which is given back before this
+	answers, and reads every row of its result as a `Row`, taken from
+	`allocator`.
+
+	This reads the rows as `query_rows_in` does: with an arena, the rows,
+	their strings and their arrays go with the arena, and nothing is left to
+	release.
+
+	@return "Every row of the result, in order"
+	@return? COMMAND_FAILED, PARSE_ERROR, UNSUPPORTED_SCAN_TYPE : "The command failed, or a row could not be scanned"
+	@return? POOL_EXHAUSTED, UNKNOWN_DRIVER, CONNECTION_FAILURE : "No connection could be taken, or none could be opened"
+*>
+fn List{Row}? pool_query_rows_in(Allocator allocator, Pool* pool, String command, args...) <Row>
+{
+	Connection conn = pool.acquire()!;
+	defer (void)pool.release(conn);
+	return query_rows_in{Row}(allocator, conn, command, ...args);
+}
+
 // ---------------------------------------------------------------------------
 // The scopes that hold a checkout
 //

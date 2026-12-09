@@ -554,6 +554,17 @@ fn List{Row}? query_rows_in(Allocator allocator, sql::Connection conn, String co
 fn Row?        query_row_in(Allocator allocator, sql::Connection conn, String command, args...) <Row>
 ```
 
+A repository that reads one query at a time does not need to hold a connection for that: `pool_query_rows_in` and `pool_query_row_in` are the one-query-one-checkout doors of the pool with the allocator first, so a read is a few lines and its rows go with the arena of the request:
+
+```c3
+if (try Listing listing = sql::pool_query_row_in{Listing}(arena, pool, cmd, listing_id))
+{
+	*out = listing;
+	return true;
+}
+return false;
+```
+
 With an arena, the whole answer is one piece of memory, which the arena frees at once: nothing in it is released a row at a time, and a fault halfway releases what was read. The idiomatic arena is the temp allocator, in a pool the size of the answer:
 
 ```c3
