@@ -29,8 +29,12 @@ interface Connection
 	fn void         close();
 	fn void?        ping();
 	fn Result?      query(String command, args...);
-	// Runs a command and answers how many rows it affected. A command that
-	// returns rows affects none: use `query` for those.
+	// Runs a command and answers how many rows it wrote. PostgreSQL answers
+	// the count of the command tag: INSERT, UPDATE, DELETE and MERGE count
+	// their rows with or without RETURNING, and every other command answers
+	// zero, a read above all. SQLite answers zero for any command that
+	// returns rows, a write with RETURNING among them: read rows with
+	// `query`.
 	fn sz?         exec(String command, args...);
 
 	// The error message of the last failed command on this connection.

@@ -286,11 +286,19 @@ fn sz? PostgresConnection.exec(&self, String command, args...) @dynamic
 	PGresult result = self.bind_parameters_and_exec(command, ...args)!;
 	defer pq::clear(result);
 
-	// A command that returns rows affects none: `query` is for those.
-	if (pq::result_status(result) == pq::ExecStatusType.TUPLES_OK) return 0;
+	// The answer is the count of the command tag. A write — INSERT, UPDATE,
+	// DELETE or MERGE — carries how many rows it wrote in its tag, with or
+	// without RETURNING. Any other tag answers zero, a count in it or not:
+	// SELECT, whose rows are `query`'s to read, and commands such as CREATE
+	// and SET. What the verb is, the tag itself says.
+	String tag = pq::cmd_status(result).str_view();
+	if (!tag.starts_with("INSERT ") && !tag.starts_with("UPDATE ")
+		&& !tag.starts_with("DELETE ") && !tag.starts_with("MERGE "))
+	{
+		return 0;
+	}
 
-	// For any other command, this is the number of rows it affected. The text
-	// is empty for a command that affects no rows, such as CREATE TABLE.
+	// The count is the last number of the tag.
 	String affected = pq::cmd_tuples(result).str_view();
 	if (affected.len == 0) return 0;
 	ulong? parsed = affected.to_ulong();

@@ -245,7 +245,7 @@ fn void test_zero_rows_answer_honestly() @test
 }
 
 // ---------------------------------------------------------------------------
-// The command tag: what exec reads, pinned as it is today
+// The command tag: what exec reads, the count of the rows the tag wrote
 // ---------------------------------------------------------------------------
 
 fn void test_exec_reports_the_command_tag() @test
@@ -255,20 +255,34 @@ fn void test_exec_reports_the_command_tag() @test
 		sql::Connection conn = sql::open("postgres", connection_string())!!;
 		defer conn.close();
 
-		conn.exec(`CREATE TEMPORARY TABLE sql_c3_tag (x int)`)!!;
+		// A command whose tag carries no count answers zero.
+		sz created = conn.exec(`CREATE TEMPORARY TABLE sql_c3_tag (x int)`)!!;
+		assert(created == 0, "exec of a CREATE should report none affected, and reported %d", created);
 
 		// A write without RETURNING: the tag of the answer says what it
 		// wrote, and exec reads the tag.
 		sz written = conn.exec(`INSERT INTO sql_c3_tag VALUES (1), (2), (3)`)!!;
 		assert(written == 3, "The tag of the INSERT should say 3, and said %d", written);
 
-		// A write with RETURNING returns rows: the contract of exec answers
-		// zero for a command that returns rows, whatever its tag wrote. The
-		// fold of the backlog — PQcmdTuples first, PQntuples second — would
-		// answer 1 here: that change is the owner's call, and this test pins
-		// the contract it would change.
+		// A write with RETURNING is a write all the same: its tag carries the
+		// rows it wrote, and exec answers the tag, not the rows of the
+		// answer.
 		sz returned = conn.exec(`INSERT INTO sql_c3_tag VALUES (4) RETURNING x`)!!;
-		assert(returned == 0, "exec of a command that returns rows should report none affected, and reported %d", returned);
+		assert(returned == 1, "The tag of the INSERT with RETURNING should say 1, and said %d", returned);
+
+		// An UPDATE with RETURNING that matched no row wrote none.
+		sz updated = conn.exec(`UPDATE sql_c3_tag SET x = 99 WHERE x = -1 RETURNING x`)!!;
+		assert(updated == 0, "The tag of the UPDATE that wrote none should say 0, and said %d", updated);
+
+		// A DELETE with RETURNING counts the rows it removed, not the rows it
+		// handed back: two here.
+		sz removed = conn.exec(`DELETE FROM sql_c3_tag WHERE x IN (1, 2) RETURNING x`)!!;
+		assert(removed == 2, "The tag of the DELETE with RETURNING should say 2, and said %d", removed);
+
+		// A read through exec answers zero: its tag does not name a write,
+		// and the rows are `query`'s to read.
+		sz selected = conn.exec(`SELECT x FROM sql_c3_tag`)!!;
+		assert(selected == 0, "exec of a SELECT should report none affected, and reported %d", selected);
 
 		// The read path counts the rows of the RETURNING answer.
 		Result res = conn.query(`INSERT INTO sql_c3_tag VALUES (5) RETURNING x`)!!;
