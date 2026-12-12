@@ -260,7 +260,7 @@ fn void? wait_for_socket(PGconn conn, bool writable, Clock started, Duration tim
 			DString text;
 			text.init(mem, 64);
 			defer text.free();
-			if (catch text.appendf("the database did not answer within %d ms", (long)(timeout / time::MS)))
+			if (catch text.appendf("the database did not answer within %d ms", timeout.to_ms()))
 			{
 				note_failure("the database did not answer within the connect timeout");
 			}
@@ -282,7 +282,7 @@ fn void? wait_for_socket(PGconn conn, bool writable, Clock started, Duration tim
 
 		// Never sleep past the deadline, and never for long: a socket that is
 		// ready early is noticed right away.
-		int wait_ms = left < 100 * time::MS ? (int)(left / time::MS) : 100;
+		int wait_ms = (int)math::min(left.to_ms(), (long)100);
 		os::Posix_pollfd socket = { .fd = fd, .events = writable ? os::POLLOUT : os::POLLIN };
 		CInt ready = os::poll(&socket, 1, wait_ms);
 

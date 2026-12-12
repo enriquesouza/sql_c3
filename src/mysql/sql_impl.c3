@@ -748,7 +748,7 @@ fn void? MysqlResult.fetch_text(&self, sz fieldnum, bool* is_null)
 		}
 		sz remaining = (sz)fetched - (sz)bind.offset;
 		if (remaining == 0) break;
-		sz copied = remaining < CHUNK ? remaining : CHUNK;
+		sz copied = min(remaining, CHUNK);
 		self.value.append((String)buffer[0 : copied]);
 		bind.offset += (CULong)copied;
 		if ((sz)bind.offset >= (sz)fetched) break;

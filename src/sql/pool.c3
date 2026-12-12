@@ -179,17 +179,18 @@ fn Pool*? create_pool_fixed(String driver_id, String connection_string, sz max_o
 *>
 fn void? Pool.free(&self)
 {
-	self.mu.lock();
-	self.close_all();
-	self.conns_inuse.free();
-	self.conns_releasing.free();
-	self.conns_unused.free();
-	self.slot_free.destroy();
-	self.mu.unlock();
+	self.mu.@in_lock()
+	{
+		self.close_all();
+		self.conns_inuse.free();
+		self.conns_releasing.free();
+		self.conns_unused.free();
+		self.slot_free.destroy();
+	};
 	self.mu.destroy();
 
-	mem::free(self.driver_id.ptr);
-	mem::free(self.connection_string.ptr);
+	self.driver_id.free(mem);
+	self.connection_string.free(mem);
 	mem::free(self);
 }
 
@@ -285,18 +286,17 @@ fn Connection? Pool.acquire(&self)
 			// Outside the mutex: connecting may take seconds.
 			Connection? opened = open(self.driver_id, self.connection_string);
 
-			self.mu.lock();
-			self.conns_opening--;
-			if (catch err = opened)
+			self.mu.@in_lock()
 			{
-				// Give the slot back, and wake a thread that may use it.
-				self.wake(1);
-				self.mu.unlock();
-				return err~;
-			}
-			self.conns_inuse.push(opened);
-			self.mu.unlock();
-			return opened;
+				self.conns_opening--;
+				if (catch err = opened)
+				{
+					self.wake(1);
+					return err~;
+				}
+				self.conns_inuse.push(opened);
+				return opened;
+			};
 		}
 
 		// The pool is full
@@ -317,10 +317,9 @@ fn Connection? Pool.acquire(&self)
 		// look again from the top, and wait again for the time that is left.
 		// The same goes for a wait that timed out: the pool is looked at once
 		// more before this thread gives up.
-		Duration remaining = deadline - time::now();
-		if (remaining > time::DURATION_ZERO)
+		if (deadline > time::now())
 		{
-			(void)self.slot_free.wait_timeout(&self.mu, remaining);
+			(void)self.slot_free.wait_until(&self.mu, deadline);
 			continue;
 		}
 
@@ -348,14 +347,16 @@ fn Connection? Pool.acquire(&self)
 *>
 fn void? Pool.release(&self, Connection conn)
 {
-	self.mu.lock();
-	self.close_expired();
-
-	// The connection is no longer in use from here on, and still takes its
-	// slot until it is back in the idle list or closed.
-	bool held = take_connection(&self.conns_inuse, conn);
-	if (held) self.conns_releasing.push(conn);
-	self.mu.unlock();
+	bool held;
+	self.mu.@in_lock()
+	{
+		self.close_expired();
+		held = self.conns_inuse.remove_first_item(conn);
+		if (held)
+		{
+			self.conns_releasing.push(conn);
+		}
+	};
 
 	// Not the connection of this pool: nothing to do.
 	if (!held) return;
@@ -368,11 +369,12 @@ fn void? Pool.release(&self, Connection conn)
 			// The connection may still be in a transaction, or be broken.
 			// Closing it is the only safe thing to do with it.
 			conn.close();
-			self.mu.lock();
-			take_connection(&self.conns_releasing, conn);
-			self.conns_closed++;
-			self.wake(1);
-			self.mu.unlock();
+			self.mu.@in_lock()
+			{
+				self.conns_releasing.remove_first_item(conn);
+				self.conns_closed++;
+				self.wake(1);
+			};
 			return err~;
 		}
 	}
@@ -381,29 +383,29 @@ fn void? Pool.release(&self, Connection conn)
 	if (conn.is_dead())
 	{
 		conn.close();
-		self.mu.lock();
-		take_connection(&self.conns_releasing, conn);
-		self.conns_closed++;
-		self.wake(1);
-		self.mu.unlock();
+		self.mu.@in_lock()
+		{
+			self.conns_releasing.remove_first_item(conn);
+			self.conns_closed++;
+			self.wake(1);
+		};
 		return;
 	}
 
-	self.mu.lock();
-	take_connection(&self.conns_releasing, conn);
-	if (self.max_idle_timeout <= time::DURATION_ZERO)
+	self.mu.@in_lock()
 	{
-		// Nothing is kept: the connection is closed as soon as it is released.
-		conn.close();
-		self.conns_closed++;
-	}
-	else
-	{
-		self.conns_unused.push({ .conn = conn, .last_used = time::now() });
-	}
-	// Pooled or closed, the slot is free for the next acquire.
-	self.wake(1);
-	self.mu.unlock();
+		self.conns_releasing.remove_first_item(conn);
+		if (self.max_idle_timeout <= time::DURATION_ZERO)
+		{
+			conn.close();
+			self.conns_closed++;
+		}
+		else
+		{
+			self.conns_unused.push({ .conn = conn, .last_used = time::now() });
+		}
+		self.wake(1);
+	};
 }
 
 <*
@@ -452,7 +454,7 @@ fn sz Pool.warm_up(&self, sz count)
 	// No more attempts than the pool has slots. A failed connect leaves its
 	// slot empty, so without this a warm-up against a database that is down
 	// would try, and fail, until `count` runs out.
-	if (count > self.max_open_conns) count = self.max_open_conns;
+	count = min(count, self.max_open_conns);
 
 	// Connections opened so far, and connects attempted so far, successful or
 	// not: each connection gets one attempt.
@@ -460,64 +462,37 @@ fn sz Pool.warm_up(&self, sz count)
 	sz attempts = 0;
 	while (attempts < count)
 	{
-		self.mu.lock();
-		self.close_expired();
-
-		// Every slot is taken, by connections of the pool or by threads that
-		// are opening one: the pool is as warm as it may get.
-		if (self.slots_taken() >= self.max_open_conns)
+		self.mu.@in_lock()
 		{
-			self.mu.unlock();
-			break;
-		}
+			self.close_expired();
 
-		// The slot is reserved while the mutex is still held, so that no other
-		// thread can take it, or open past max_open_conns, while this one is
-		// connecting.
-		self.conns_opening++;
-		self.mu.unlock();
+			if (self.slots_taken() >= self.max_open_conns)
+			{
+				break;
+			}
+
+			self.conns_opening++;
+		};
 
 		// Outside the mutex: connecting may take seconds.
 		Connection? opened = open(self.driver_id, self.connection_string);
 
-		self.mu.lock();
-		self.conns_opening--;
-		attempts++;
-		if (catch failed = opened)
+		self.mu.@in_lock()
 		{
-			// Not an error: the slot stays empty for the next acquire that
-			// needs it. Give it back, and wake a thread that may use it.
-			self.wake(1);
-			self.mu.unlock();
-			continue;
-		}
+			self.conns_opening--;
+			attempts++;
+			if (catch failed = opened)
+			{
+				self.wake(1);
+				continue;
+			}
 
-		// Idle from now on, like a connection that was just released.
-		self.conns_unused.push({ .conn = opened, .last_used = time::now() });
-		// A connection is back in the idle list, and a thread that waits in
-		// acquire may have been waiting for the slot this one took.
-		self.wake(1);
-		self.mu.unlock();
+			self.conns_unused.push({ .conn = opened, .last_used = time::now() });
+			self.wake(1);
+		};
 		opened_count++;
 	}
 	return opened_count;
-}
-
-// Takes `conn` out of `list`, answering false when the list does not hold it.
-// The caller holds the mutex of the pool.
-fn bool take_connection(List{Connection}* list, Connection conn) @private
-{
-	sz i = 0;
-	while (i < list.len())
-	{
-		if (list.get(i) == conn)
-		{
-			list.remove_at(i);
-			return true;
-		}
-		i++;
-	}
-	return false;
 }
 
 // How many of the `max_open_conns` slots are taken, by a connection of the
@@ -571,10 +546,10 @@ fn void Pool.close_all(&self)
 *>
 fn sz Pool.conns_pooled(&self)
 {
-	self.mu.lock();
-	sz taken = self.slots_taken();
-	self.mu.unlock();
-	return taken;
+	self.mu.@in_lock()
+	{
+		return self.slots_taken();
+	};
 }
 
 <*
@@ -582,10 +557,12 @@ fn sz Pool.conns_pooled(&self)
 *>
 fn sz Pool.conns_available(&self)
 {
-	self.mu.lock();
-	sz taken = self.slots_taken();
-	self.mu.unlock();
-	return taken < self.max_open_conns ? self.max_open_conns - taken : 0;
+	sz taken;
+	self.mu.@in_lock()
+	{
+		taken = self.slots_taken();
+	};
+	return max((sz)0, self.max_open_conns - taken);
 }
 
 // ---------------------------------------------------------------------------

@@ -20,8 +20,17 @@ fn bool read_int(String s, sz* i, int min_digits, int max_digits, int* out)
 	sz end = start;
 	while (end < s.len && end - start < max_digits && s[end].is_digit()) end++;
 	if (end - start < min_digits) return false;
-	int value = 0;
-	for (sz k = start; k < end; k++) value = value * 10 + (int)(s[k] - '0');
+	if (end == start)
+	{
+		*i = end;
+		*out = 0;
+		return true;
+	}
+	int? value = s[start : end - start].to_int();
+	if (catch value)
+	{
+		return false;
+	}
 	*i = end;
 	*out = value;
 	return true;
@@ -47,8 +56,8 @@ fn bool is_decimal_integer(String text)
 
 // The bounds of a long, spelled out: the compiler answers no long.max and
 // no long.min to ask of the type.
-const long LONG_MAX_VALUE = 9223372036854775807;
-const long LONG_MIN_VALUE = -9223372036854775807 - 1;
+const long LONG_MAX_VALUE = long::max;
+const long LONG_MIN_VALUE = long::min;
 
 <*
 	Reads the long that `text` starts with, with the semantics of `strtoll`:
@@ -81,42 +90,35 @@ fn long to_long_saturating(String text, bool* parsed)
 	// The greatest magnitude the sign allows: the greatest long for a
 	// positive number, and one more for a negative one, whose smallest
 	// value, minus long.min, no positive long holds. Held as an ulong.
-	ulong bound = negative ? (ulong)LONG_MAX_VALUE + 1 : (ulong)LONG_MAX_VALUE;
-	ulong cutoff = bound / 10;
-	int cutlim = (int)(bound % 10);
-
-	// Accumulated as an ulong, so that the magnitude of the smallest long
-	// fits. A value past the bound stops growing: the read saturates, like
-	// `strtoll` clamps at LONG_MAX and LONG_MIN.
-	ulong value = 0;
+	long value = 0;
 	while (i < text.len && text[i].is_digit())
 	{
-		ulong digit = (ulong)(text[i] - '0');
-		if (value > cutoff || (value == cutoff && digit > (ulong)cutlim))
+		long digit = (long)(text[i] - '0');
+		if (negative)
 		{
-			value = bound;
+			value = value.sat_mul(10).sat_sub(digit);
 		}
 		else
 		{
-			value = value * 10 + digit;
+			value = value.sat_mul(10).sat_add(digit);
 		}
 		i++;
 		*parsed = true;
 	}
-
-	if (!negative) return (long)value;
-	// The one value past the positive bounds is the smallest long itself.
-	if (value > (ulong)LONG_MAX_VALUE) return LONG_MIN_VALUE;
-	return -(long)value;
+	return value;
 }
 
 // The days of a month of the Gregorian calendar, which is the one PostgreSQL,
 // MySQL and SQLite count their dates in.
 fn int days_in_month(int year, int month)
 {
-	const int[] DAYS = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+	Month m = Month::from_ordinal(month - 1);
 	bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-	return DAYS[month - 1] + (month == 2 && leap ? 1 : 0);
+	if (m.leap && leap)
+	{
+		return m.days + 1;
+	}
+	return m.days;
 }
 
 <*
@@ -261,7 +263,10 @@ fn DateTime? parse_timestamp(String s, bool* has_tz, int* tz_seconds)
 // Skips the blanks that PostgreSQL allows around the elements of an array.
 fn sz skip_blanks(String s, sz i) <Ar>
 {
-	while (i < s.len && (s[i] == ' ' || s[i] == '\t')) i++;
+	while (i < s.len && s[i].is_blank())
+	{
+		i++;
+	}
 	return i;
 }
 
@@ -292,13 +297,12 @@ fn sz? find_array_element(String s, sz at, sz* start, bool* quoted) <Ar>
 		return at + 1;
 	}
 
-	while (at < s.len && s[at] != ',' && s[at] != ' ' && s[at] != '\t') at++;
+	at += s[at..].index_of_chars(", \t") ?? (s.len - at);
 	// A quote, a brace or a backslash in an element without quotes shows that
 	// the text is an array of more than one dimension, or is damaged.
-	for (sz k = *start; k < at; k++)
+	if (@ok(s[*start : at - *start].index_of_chars("\"{\\}")))
 	{
-		char c = s[k];
-		if (c == '"' || c == '{' || c == '}' || c == '\\') return PARSE_ERROR~;
+		return PARSE_ERROR~;
 	}
 	return at;
 }

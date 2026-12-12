@@ -113,38 +113,35 @@ fn sz element_size_of(typeid element)
 // count, dimension and length of the binary formats.
 fn void append_unit(List{char}* bytes, uint unit)
 {
-	for (int bit_index = 24; bit_index >= 0; bit_index -= 8)
-	{
-		bytes.push((char)((unit >> bit_index) & 0xff));
-	}
+	char[uint::size] buffer @noinit;
+	bitorder::store_be(&buffer, unit);
+	bytes.push_all(&buffer);
 }
 
 // Appends a signed 64-bit number, network byte order.
 fn void append_int64(List{char}* bytes, long number)
 {
-	for (int bit_index = 56; bit_index >= 0; bit_index -= 8)
-	{
-		bytes.push((char)((number >> bit_index) & 0xff));
-	}
+	char[long::size] buffer @noinit;
+	bitorder::store_be(&buffer, number);
+	bytes.push_all(&buffer);
 }
 
 // Appends a double as its IEEE 754 bits, network byte order.
 fn void append_double(List{char}* bytes, double number)
 {
-	ulong bits = bitcast(number, ulong);
-	for (int bit_index = 56; bit_index >= 0; bit_index -= 8)
-	{
-		bytes.push((char)((bits >> bit_index) & 0xff));
-	}
+	char[ulong::size] buffer @noinit;
+	bitorder::store_be(&buffer, bitcast(number, ulong));
+	bytes.push_all(&buffer);
 }
 
 // Appends the bytes of the value at `slot`.
 fn void append_bytes(List{char}* bytes, char* slot, sz count)
 {
-	for (sz byte_index = 0; byte_index < count; byte_index++)
+	if (count <= 0)
 	{
-		bytes.push(slot[byte_index]);
+		return;
 	}
+	bytes.push_all(slot[:count]);
 }
 
 // Appends one element of the array of the element type `element`, read at
@@ -208,11 +205,7 @@ struct ListLayout
 
 // The layout of a slice, read through a pointer to a slice whose element type
 // is only known at runtime.
-struct SliceLayout
-{
-	void* ptr;
-	sz len;
-}
+alias SliceLayout = SliceRaw;
 
 // One parameter as libpq receives it: its type, its format and its bytes.
 struct NativeParam
@@ -268,7 +261,7 @@ fn void encode_native(NativeParam* param, Allocator allocator, typeid t, void* v
 		char* first_slot;
 		if (t.kind == TypeKind.SLICE)
 		{
-			SliceLayout slice = *(SliceLayout*)value;
+			SliceRaw slice = *(SliceRaw*)value;
 			count = slice.len;
 			first_slot = (char*)slice.ptr;
 		}
@@ -291,7 +284,7 @@ fn void encode_text(NativeParam* param, Allocator allocator, String text)
 {
 	List{char} bytes = {};
 	bytes.init(allocator);
-	append_bytes(&bytes, text.ptr, text.len);
+	bytes.push_all(text);
 	bytes.push(0);
 	param.oid = (Oid)0;
 	param.format = PARAM_FORMAT_TEXT;

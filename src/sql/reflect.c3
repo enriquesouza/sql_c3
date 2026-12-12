@@ -445,8 +445,7 @@ fn void? read_field_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 		String raw = column_of(res, column, &is_null);
 		if (is_null)
 		{
-			field.value = {};
-			field.has_value = false;
+			field.reset();
 			return;
 		}
 		$if holds_many($Inner):
@@ -481,7 +480,7 @@ fn void? read_jsonb_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 	if (is_null)
 	{
 		$if FieldType::is_generic(Maybe):
-			*field = {};
+			field.reset();
 		$else
 			$if FieldType::kind == TypeKind.POINTER:
 				*field = null;
@@ -495,8 +494,7 @@ fn void? read_jsonb_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 		var $Doc = FieldType::generic_args[0];
 		$Doc? inner_parsed = json_c3::from_json{$Doc}(raw);
 		if (catch inner_parsed) return PARSE_ERROR~;
-		field.value = inner_parsed;
-		field.has_value = true;
+		field.set(inner_parsed);
 		return;
 	$endif
 	FieldType? parsed = json_c3::from_json{FieldType}(raw);
@@ -555,10 +553,7 @@ fn void clear_list_in(Allocator allocator, List{Elem}* list) <Elem>
 // itself is no one's.
 fn void fill_list_in(Allocator allocator, List{Elem}* list, Elem[] elements) <Elem>
 {
-	foreach (element : elements)
-	{
-		list.push(element);
-	}
+	list.push_all(elements);
 	alloc::free(allocator, elements.ptr);
 }
 
@@ -771,16 +766,10 @@ fn String[] repeated_fields() <Row>
 	{
 		// A name that an earlier field reads already is a repeat. It goes in
 		// the list once, at the second field that reads it.
-		bool earlier = false;
-		for (sz j = 0; j < i; j++)
+		if (!array::contains(columns.array_view()[0 : i], columns[i]))
 		{
-			if (columns[j] == columns[i])
-			{
-				earlier = true;
-				break;
-			}
+			continue;
 		}
-		if (!earlier) continue;
 		if (names.contains(columns[i])) continue;
 		names.push(columns[i].copy(mem));
 	}
