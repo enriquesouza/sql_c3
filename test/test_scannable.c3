@@ -17,9 +17,9 @@ struct MyScanner
 	bool valid;
 }
 
-fn void? MyScanner.decode(&self, ZString raw_value) @dynamic
+fn void? MyScanner.decode(&self, String raw_value) @dynamic
 {
-	self.int_value = raw_value.str_view().to_int()!!;
+	self.int_value = raw_value.to_int()!!;
 	self.valid = true;
 }
 
@@ -314,8 +314,8 @@ fn void test_illegal_column_access() @test
 		assert(res.next(), "Expected at least one row, got none");
 
 		assert(res.num_columns() == 1, "The result should have one column");
-		assert(res.column_name(0) == "only_column", "The column should be named only_column, was '%s'", res.column_name(0));
-		assert(res.column_index("only_column") == 0, "only_column should be column 0");
-		assert(res.column_index("missing") == -1, "A missing column should answer -1");
+		assert((res.column_name(0) ?? "") == "only_column", "The column should be named only_column, was '%s'", res.column_name(0) ?? "");
+		assert(res.column_index("only_column")!! == 0, "only_column should be column 0");
+		assert(!@ok(res.column_index("missing")), "A missing column should answer NOT_FOUND");
 	};
 }

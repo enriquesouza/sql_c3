@@ -4,7 +4,6 @@ import std::collections::list;
 import std::thread;
 import std::time;
 
-// A connection waiting in the pool, with the moment it was released.
 struct ConnLastUsed
 {
 	Connection conn;
@@ -59,37 +58,16 @@ struct ConnLastUsed
 struct Pool
 {
 	Mutex mu;
-
-	// Signalled, under `mu`, once for every slot that frees up: a connection
-	// is back in the idle list, or was closed. Threads that wait in `acquire`
-	// sleep on it.
 	ConditionVariable slot_free;
 	String driver_id;
 	String connection_string;
 	List{Connection} conns_inuse;
-
-	// Connections that were released and are not back in the idle list yet,
-	// because their open transaction is being rolled back outside of the
-	// mutex. They still take their slot.
 	List{Connection} conns_releasing;
 	List{ConnLastUsed} conns_unused;
-
-	// Set when the pool is created. Do not change them while it is in use.
 	sz max_open_conns;
 	Duration max_idle_timeout;
-
-	// How long `acquire` waits for a connection to be released when every
-	// connection of the pool is in use. Zero, or less, means it does not wait.
 	Duration wait_timeout;
-
-	// Slots taken by threads that are opening a connection outside of the
-	// mutex. They count as connections, and keep the pool from opening more
-	// than `max_open_conns`.
 	sz conns_opening;
-
-	// How many connections the pool itself has closed so far: idle ones that
-	// had expired, and ones that were discarded when released, because the
-	// rollback of their transaction failed.
 	sz conns_closed;
 }
 
@@ -104,7 +82,7 @@ struct Pool
 *>
 fn Pool*? create_pool(String driver_id, String connection_string, sz max_open_conns, Duration max_idle_timeout)
 {
-	return create_pool_with_wait(driver_id, connection_string, max_open_conns, max_idle_timeout, (Duration)0);
+	return create_pool_with_wait(driver_id, connection_string, max_open_conns, max_idle_timeout, time::DURATION_ZERO);
 }
 
 <*
@@ -119,13 +97,15 @@ fn Pool*? create_pool_with_wait(String driver_id, String connection_string, sz m
 {
 	Pool* pool = mem::new(Pool);
 	defer catch mem::free(pool);
-	if (catch err = pool.mu.init()) return err~;
+	if (catch err = pool.mu.init())
+	{
+		return err~;
+	}
 	if (catch err = pool.slot_free.init())
 	{
 		pool.mu.destroy();
 		return err~;
 	}
-	// The pool keeps its own copy, so the caller's strings may be temporary.
 	pool.driver_id = driver_id.copy(mem);
 	pool.connection_string = connection_string.copy(mem);
 	pool.max_open_conns = max_open_conns;
@@ -194,25 +174,18 @@ fn void? Pool.free(&self)
 	mem::free(self);
 }
 
-// Closes the idle connections that have been idle for too long, and wakes one
-// waiting thread for each slot that frees up. The caller holds the mutex.
 fn void Pool.close_expired(&self)
 {
 	Time now = time::now();
 	sz freed = 0;
-	sz i = 0;
-	while (i < self.conns_unused.len())
+	foreach_r (i, entry : self.conns_unused)
 	{
-		if (self.conns_unused[i].last_used + self.max_idle_timeout <= now)
+		if (entry.last_used + self.max_idle_timeout <= now)
 		{
-			self.conns_unused[i].conn.close();
+			entry.conn.close();
 			self.conns_unused.remove_at(i);
 			self.conns_closed++;
 			freed++;
-		}
-		else
-		{
-			i++;
 		}
 	}
 	self.wake(freed);
@@ -246,23 +219,18 @@ fn void Pool.close_expired(&self)
 *>
 fn Connection? Pool.acquire(&self)
 {
-	// The moment the wait must end, taken the first time the pool is found full.
-	Time deadline = (Time)0;
-	bool has_deadline = false;
+	Time? deadline = NOT_FOUND~;
 
 	self.mu.lock();
 	while (true)
 	{
 		self.close_expired();
 
-		// First reuse an unused, open connection
 		ConnLastUsed? idle = self.conns_unused.pop();
 		if (try reused = idle)
 		{
 			if (reused.conn.is_dead())
 			{
-				// Its socket died while it waited. Closing it is local and
-				// brief; a new connection takes its place below.
 				reused.conn.close();
 				self.conns_closed++;
 			}
@@ -274,16 +242,11 @@ fn Connection? Pool.acquire(&self)
 			}
 		}
 
-		// None is idle: reserve a slot and open a new one, unless the pool is full
 		if (self.slots_taken() < self.max_open_conns)
 		{
-			// The slot is reserved while the mutex is still held, so that no
-			// other thread can take it, or open past max_open_conns, while this
-			// one is connecting.
 			self.conns_opening++;
 			self.mu.unlock();
 
-			// Outside the mutex: connecting may take seconds.
 			Connection? opened = open(self.driver_id, self.connection_string);
 
 			self.mu.@in_lock()
@@ -299,31 +262,22 @@ fn Connection? Pool.acquire(&self)
 			};
 		}
 
-		// The pool is full
 		if (self.wait_timeout <= time::DURATION_ZERO)
 		{
 			self.mu.unlock();
 			return POOL_EXHAUSTED~;
 		}
-		if (!has_deadline)
+		if (catch deadline)
 		{
 			deadline = time::now() + self.wait_timeout;
-			has_deadline = true;
 		}
 
-		// Sleep until a slot frees up or the deadline passes. Waking up is no
-		// guarantee of getting a connection: the wake-up may have been for a
-		// connection that another thread took first, or for nothing at all. So
-		// look again from the top, and wait again for the time that is left.
-		// The same goes for a wait that timed out: the pool is looked at once
-		// more before this thread gives up.
-		if (deadline > time::now())
+		if (try target = deadline && target > time::now())
 		{
-			(void)self.slot_free.wait_until(&self.mu, deadline);
+			(void)self.slot_free.wait_until(&self.mu, target);
 			continue;
 		}
 
-		// The time to wait is over, and the loop has just found nothing to take.
 		self.mu.unlock();
 		return POOL_EXHAUSTED~;
 	}
@@ -358,16 +312,15 @@ fn void? Pool.release(&self, Connection conn)
 		}
 	};
 
-	// Not the connection of this pool: nothing to do.
-	if (!held) return;
+	if (!held)
+	{
+		return;
+	}
 
-	// Outside the mutex: the rollback is a round trip to the database.
 	if (conn.tx_in_progress())
 	{
 		if (catch err = conn.tx_rollback())
 		{
-			// The connection may still be in a transaction, or be broken.
-			// Closing it is the only safe thing to do with it.
 			conn.close();
 			self.mu.@in_lock()
 			{
@@ -379,7 +332,6 @@ fn void? Pool.release(&self, Connection conn)
 		}
 	}
 
-	// A broken connection is never handed out again.
 	if (conn.is_dead())
 	{
 		conn.close();
@@ -447,17 +399,13 @@ fn void? Pool.release(&self, Connection conn)
 *>
 fn sz Pool.warm_up(&self, sz count)
 {
-	// Nothing may stay idle: a connection opened now would be closed by the
-	// next acquire. Leave the connecting to the acquire that needs it.
-	if (self.max_idle_timeout <= time::DURATION_ZERO) return 0;
+	if (self.max_idle_timeout <= time::DURATION_ZERO)
+	{
+		return 0;
+	}
 
-	// No more attempts than the pool has slots. A failed connect leaves its
-	// slot empty, so without this a warm-up against a database that is down
-	// would try, and fail, until `count` runs out.
 	count = min(count, self.max_open_conns);
 
-	// Connections opened so far, and connects attempted so far, successful or
-	// not: each connection gets one attempt.
 	sz opened_count = 0;
 	sz attempts = 0;
 	while (attempts < count)
@@ -474,7 +422,6 @@ fn sz Pool.warm_up(&self, sz count)
 			self.conns_opening++;
 		};
 
-		// Outside the mutex: connecting may take seconds.
 		Connection? opened = open(self.driver_id, self.connection_string);
 
 		self.mu.@in_lock()
@@ -495,16 +442,11 @@ fn sz Pool.warm_up(&self, sz count)
 	return opened_count;
 }
 
-// How many of the `max_open_conns` slots are taken, by a connection of the
-// pool or by a thread that is opening one. The caller holds the mutex.
 fn sz Pool.slots_taken(&self)
 {
 	return self.conns_inuse.len() + self.conns_releasing.len() + self.conns_unused.len() + self.conns_opening;
 }
 
-// Wakes `slots` threads that wait in `acquire`, one for each slot that freed
-// up. The caller holds the mutex: the freed slot is visible to a woken thread,
-// and to one that is about to sleep, before either can look at the pool.
 fn void Pool.wake(&self, sz slots)
 {
 	for (sz i = 0; i < slots; i++)
@@ -513,8 +455,6 @@ fn void Pool.wake(&self, sz slots)
 	}
 }
 
-// Closes every connection, in use or idle. The caller holds the mutex, and no
-// other thread may be using the pool.
 fn void Pool.close_all(&self)
 {
 	foreach (conn : self.conns_inuse)
@@ -564,22 +504,6 @@ fn sz Pool.conns_available(&self)
 	};
 	return max((sz)0, self.max_open_conns - taken);
 }
-
-// ---------------------------------------------------------------------------
-// One query, one checkout
-//
-// The doors below take a connection out of the pool, run one command on it,
-// and give it back before they answer: the checkout lives and dies inside
-// the door, on every exit path, and a caller cannot hold a connection by
-// forgetting it. The answer of a command is whole in the client when the
-// door returns — PostgreSQL buffers its results, and these doors copy or
-// scan the answer before the connection goes back — so the caller reads
-// what it received after the release, as it must.
-//
-// A multi-statement scope holds the checkout through one of the body doors
-// at the end of this section, which give the connection back on every exit
-// path, whatever the body answers.
-// ---------------------------------------------------------------------------
 
 <*
 	Runs `command` on a connection of `pool`, which is given back before this
@@ -689,32 +613,6 @@ fn List{Row}? pool_query_rows_in(Allocator allocator, Pool* pool, String command
 	return query_rows_in{Row}(allocator, conn, command, ...args);
 }
 
-// ---------------------------------------------------------------------------
-// The scopes that hold a checkout
-//
-// One door per statement is what most callers want, above. A caller that
-// needs several commands on one connection — a transaction, mostly — hands
-// a body to one of the doors here: the checkout is taken before the body
-// runs and given back after it answers, whether it answers with a value or
-// with a fault. The give-back is the door's, and not the caller's to
-// remember.
-//
-//     fn void? book_the_stories(void* context, Connection conn)
-//     {
-//         conn.exec(`INSERT INTO totals VALUES (1)`)?;
-//         conn.tx_commit()?;          // A scope that writes commits.
-//         return;
-//     }
-//
-//     pool.in_transaction(book_the_stories, null)?;
-//
-// A body that exits before the commit — a fault, or no commit at all —
-// leaves the transaction open, and the release reads the open flag of the
-// connection itself: what was not proven committed is rolled back, and the
-// connection is never pooled as one that is in a transaction.
-// ---------------------------------------------------------------------------
-
-// What a scope body runs on the connection the pool checked out for it.
 alias ConnectionBody = fn void?(void* context, Connection conn);
 
 <*
@@ -734,9 +632,6 @@ alias ConnectionBody = fn void?(void* context, Connection conn);
 fn void? Pool.with_connection(&self, ConnectionBody body, void* context)
 {
 	Connection conn = self.acquire()!;
-	// A release that cannot roll the transaction back closes the connection
-	// itself, which is the best the give-back can do: its fault has nowhere
-	// to go at scope exit, and says nothing the caller could act on.
 	defer (void)self.release(conn);
 	body(context, conn)!;
 }
@@ -758,7 +653,6 @@ fn void? Pool.with_connection(&self, ConnectionBody body, void* context)
 fn void? Pool.in_transaction(&self, ConnectionBody body, void* context)
 {
 	Connection conn = self.acquire()!;
-	// See `with_connection`: the give-back discards what release answers.
 	defer (void)self.release(conn);
 	conn.tx_begin()!;
 	body(context, conn)!;

@@ -265,10 +265,10 @@ interface Result
 {
 	fn sz          num_columns();
 
-	// The name of a column, and the position of the column with a name (-1 if
-	// there is none). The name is only valid until `close`.
-	fn String      column_name(sz fieldnum);
-	fn int         column_index(String name);
+	// Name of a column, by its zero-based position. The name is only valid until `close`.
+	fn String?     column_name(sz fieldnum);
+	// Position of the column with a name, or NOT_FOUND~ if there is none.
+	fn sz?         column_index(String name);
 
 	// Moves to the next row, the first one included, and answers whether there
 	// is a row to read. It answers false when there are no more rows, and just
@@ -279,13 +279,13 @@ interface Result
 
 	// The text of a column of the current row, as a view into the memory of
 	// the result and not a copy. The view is valid until the next `next`, and
-	// until `close`: copy it to keep it. It is empty when the column is NULL,
-	// when there is no current row, and when the result has no such column.
-	fn String       column_text(sz fieldnum);
+	// until `close`: copy it to keep it. Empty `Maybe` when the column is NULL;
+	// `ILLEGAL_COLUMN_ACCESS~` when there is no current row or no such column.
+	fn Maybe{String}? column_text(sz fieldnum);
 
-	// Whether the column of the current row is NULL. False when the result
-	// has no such column, and when there is no current row.
-	fn bool         column_is_null(sz fieldnum);
+	// Whether the column of the current row is NULL. `ILLEGAL_COLUMN_ACCESS~`
+	// when the result has no such column or there is no current row.
+	fn bool?        column_is_null(sz fieldnum);
 
 	fn void         close();
 
@@ -298,15 +298,15 @@ interface Result
 
 	// The size of the answer, when the driver knows it before any row is
 	// read: rows and the sum of the text of every column of every row.
-	// Both zero when the driver cannot tell — a result that is not whole
-	// in the client yet cannot be sized. `collect_rows` makes one block of
-	// it; with zeros its arena grows a page at a time.
-	fn AnswerSize   answer_size();
+	// `NOT_IMPLEMENTED~` when the driver cannot tell — a result that is not
+	// whole in the client yet cannot be sized. `collect_rows` makes one block
+	// of it; otherwise its arena grows a page at a time.
+	fn AnswerSize?  answer_size();
 }
 
 interface Scannable
 {
-	fn void?        decode(ZString raw_value);
+	fn void?        decode(String raw_value);
 }
 
 struct Pool {}
@@ -418,19 +418,21 @@ The PostgreSQL driver answers nothing, whatever happened: it receives a whole co
 
 ### Reading a column as text
 
-`column_text(fieldnum)` answers the text of a column of the current row, and `column_is_null(fieldnum)` whether that column is SQL `NULL`. The text is a view into the memory of the result, and not a copy: it is valid until the next `next()`, and until `close()`. Copy it to keep it. The view is empty when the column is `NULL`, when there is no current row, and when the result has no such column; `column_is_null` answers false for the last two.
+`column_text(fieldnum)` answers a `Maybe{String}` with the text of a column of the current row (empty `Maybe` when the column is SQL `NULL`), and `column_is_null(fieldnum)` answers whether that column is SQL `NULL`. Both answer `ILLEGAL_COLUMN_ACCESS` when there is no current row or no such column. The text is a view into the memory of the result, and not a copy: it is valid until the next `next()`, and until `close()`. Copy it to keep it.
 
 ```c3
 	while (res.next())
 	{
-		if (res.column_is_null(1))
+		if (res.column_is_null(1) ?? false)
 		{
 			// The note is NULL: there is no text to read.
 			continue;
 		}
 
 		// A view: valid until the next `next`, and until `close`.
-		String note = res.column_text(1);
+		Maybe{String}? maybe_note = res.column_text(1);
+		if (catch err = maybe_note) { return err~; }
+		String note = maybe_note.get() ?? "";
 
 		// A copy of it, which stays valid and is the caller's to release.
 		String kept = note.copy(mem);
@@ -483,7 +485,7 @@ fn void? run(sql::Connection conn)
 `query_rows` reads the fields of the struct at compile time, with `$Type::members`, and calls `scan_field` once for every field that matches a column. There is no table of members to look up at runtime, and a field that cannot be a column costs nothing. `query_row` answers the first row, or the fault `NOT_FOUND` when there is none.
 
 ```c3
-struct Listing
+struct Item
 {
 	long id;
 	String title;
@@ -491,18 +493,18 @@ struct Listing
 	DateTime created_at;
 	TzDateTime updated_at;
 	int[] filters;
-	String[] photos;
+	String[] images;
 	List{String}* tags;    // a list, by value or by pointer, is read as an array
 
 	int page;              // not a column: left untouched
 }
 
-fn void? listings(sql::Connection conn)
+fn void? items(sql::Connection conn)
 {
-	String cmd = `SELECT * FROM listing WHERE advertiser_id = $1`;
-	List{Listing}? made = sql::query_rows{Listing}(conn, cmd, (long)42);
+	String cmd = `SELECT * FROM item WHERE owner_id = $1`;
+	List{Item}? made = sql::query_rows{Item}(conn, cmd, (long)42);
 	if (catch err = made) { return err~; }
-	List{Listing} rows = made;
+	List{Item} rows = made;
 
 	foreach (&row : rows)
 	{
@@ -531,12 +533,12 @@ The strings and the arrays of the rows are on the heap, so they stay valid after
 `collect_rows` is the arena without the ceremony: the library asks the result for the size of the answer — PostgreSQL knows it, for its results are whole in the client by then — makes **one block** for it, reads the whole answer into it, and hands the list back with the arena it lives in. A driver that cannot tell (SQLite, MySQL) gets an arena that grows a page at a time. Either way: one call to `free` releases the rows, their strings and arrays, the list, and the arena — no `@free_scanned` per row, no allocator to name:
 
 ```c3
-sql::Rows{Listing}? made = sql::collect_rows{Listing}(conn, `SELECT * FROM listing WHERE advertiser_id = $1`, (long)42);
+sql::Rows{Item}? made = sql::collect_rows{Item}(conn, `SELECT * FROM item WHERE owner_id = $1`, (long)42);
 if (catch err = made)
 {
 	// A command that fails answers its fault here; nothing is kept.
 }
-sql::Rows{Listing} rows = made;
+sql::Rows{Item} rows = made;
 foreach (&row : rows.items)
 {
 	// [... use row ...]
@@ -557,9 +559,9 @@ fn Row?        query_row_in(Allocator allocator, sql::Connection conn, String co
 A repository that reads one query at a time does not need to hold a connection for that: `pool_query_rows_in` and `pool_query_row_in` are the one-query-one-checkout doors of the pool with the allocator first, so a read is a few lines and its rows go with the arena of the request:
 
 ```c3
-if (try Listing listing = sql::pool_query_row_in{Listing}(arena, pool, cmd, listing_id))
+if (try Item item = sql::pool_query_row_in{Item}(arena, pool, cmd, item_id))
 {
-	*out = listing;
+	*out = item;
 	return true;
 }
 return false;
@@ -571,14 +573,14 @@ With an arena, the whole answer is one piece of memory, which the arena frees at
 import sql;
 import std::collections::list;
 
-fn void? listings(sql::Connection conn)
+fn void? items(sql::Connection conn)
 {
-	String cmd = `SELECT * FROM listing WHERE advertiser_id = $1`;
+	String cmd = `SELECT * FROM item WHERE owner_id = $1`;
 
 	// The whole answer is one piece of memory, which the arena frees at once.
 	mem::@pool_init(mem, 8 * mem::MB)
 	{
-		List{Listing}? made = sql::query_rows_in{Listing}(tmem, conn, cmd, (long)42);
+		List{Item}? made = sql::query_rows_in{Item}(tmem, conn, cmd, (long)42);
 		if (catch err = made)
 		{
 			// A command that fails, before its first row or after any of
@@ -586,7 +588,7 @@ fn void? listings(sql::Connection conn)
 			// the pool: nothing is left to release by hand.
 			return err~;
 		}
-		List{Listing} rows = made;
+		List{Item} rows = made;
 
 		foreach (&row : rows)
 		{
@@ -596,7 +598,7 @@ fn void? listings(sql::Connection conn)
 		// A single row, read into the same pool: the first row, or
 		// NOT_FOUND when there is none, and the fault of a command that
 		// failed before it.
-		Listing? one = sql::query_row_in{Listing}(tmem, conn, cmd, (long)42);
+		Item? one = sql::query_row_in{Item}(tmem, conn, cmd, (long)42);
 		if (catch err = one) { return err~; }
 
 		// [... use one ...]
@@ -610,16 +612,16 @@ Do not call `@free_scanned`, nor `mem::free`, on a row of such a list: they woul
 The pool is one block of the size given to `@pool_init`; what no longer fits in it is taken from the allocator behind the pool, one allocation each, as with `mem`. So size the pool for the answer: one that is too large only reserves memory, and one that is too small spends it. For an arena you keep, take the `DynamicArenaAllocator` of the standard library, whose pages beyond the first keep the arena's one-piece behaviour. The `BackedArenaAllocator` suits a different job — save points with `mark` and `reset` — and for a whole answer it is the wrong one: past its first block it asks its backing allocator once per value. An arena of your own, read into by hand:
 
 ```c3
-fn void? listings_in_an_arena(sql::Connection conn)
+fn void? items_in_an_arena(sql::Connection conn)
 {
 	allocators::BackedArenaAllocator*? made = allocators::new_backed_allocator(mem::MB, mem);
 	if (catch err = made) { return err~; }
 	allocators::BackedArenaAllocator* arena = made;
 
-	String cmd = `SELECT * FROM listing WHERE advertiser_id = $1`;
-	List{Listing}? read = sql::query_rows_in{Listing}((Allocator)arena, conn, cmd, (long)42);
+	String cmd = `SELECT * FROM item WHERE owner_id = $1`;
+	List{Item}? read = sql::query_rows_in{Item}((Allocator)arena, conn, cmd, (long)42);
 	if (catch err = read) { arena.destroy(); return err~; }
-	List{Listing} rows = read;
+	List{Item} rows = read;
 
 	// [... use rows ...]
 
@@ -631,15 +633,15 @@ fn void? listings_in_an_arena(sql::Connection conn)
 A result can also be read a row at a time into an arena, with `scan_row_in(allocator, res, &row)`, which matches fields to columns as `query_rows_in` does, for a result positioned on a row by `next()`. It asks the result for the column of every field on every row; `row_columns` finds those once for a result, and `scan_row_at` reads each row by them:
 
 ```c3
-	sql::RowColumns{Listing} columns = sql::row_columns{Listing}(res);
+	sql::RowColumns{Item} columns = sql::row_columns{Item}(res);
 	while (res.next())
 	{
-		Listing listing;
-		if (catch err = sql::scan_row_at{Listing}(columns, tmem, res, &listing))
+		Item item;
+		if (catch err = sql::scan_row_at{Item}(columns, tmem, res, &item))
 		{
 			// [... handle the fault ...]
 		}
-		// [... use listing ...]
+		// [... use item ...]
 	}
 ```
 
@@ -648,16 +650,16 @@ What the `decode` of a custom type keeps is the one exception, in an arena as ou
 For a struct that is meant to mirror a table, two functions tell whether it still does, which makes a good test:
 
 ```c3
-Result? made = conn.query(`SELECT * FROM listing`);
+Result? made = conn.query(`SELECT * FROM item`);
 if (catch err = made) { return err~; }
 Result res = made;
 
 // The columns that no field reads: one is missing from the struct, or has a
 // type that cannot be read yet.
-String[] unread = sql::unread_columns{Listing}(res);
+String[] unread = sql::unread_columns{Item}(res);
 
 // The columns that more than one field would read.
-String[] repeated = sql::repeated_fields{Listing}();
+String[] repeated = sql::repeated_fields{Item}();
 ```
 
 Both answer copies on the heap: release each name with `mem::free` on its `ptr`, and the array the same way.
@@ -673,9 +675,9 @@ struct MyScanner
 	bool valid;
 }
 
-fn void? MyScanner.decode(&self, ZString raw_value) @dynamic
+fn void? MyScanner.decode(&self, String raw_value) @dynamic
 {
-	int? value = raw_value.str_view().to_int();
+	int? value = raw_value.to_int();
 	if (catch err = value) { return err~; }
 	self.int_value = value;
 	self.valid = true;

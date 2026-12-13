@@ -51,14 +51,14 @@ fn void test_answer_size_counts_the_whole_answer() @test
 		Result res = queried;
 		defer res.close();
 
-		sql::AnswerSize answer = res.answer_size();
+		sql::AnswerSize answer = res.answer_size()!!;
 		assert(answer.rows == 5, "The answer has 5 rows, and the size says %d", answer.rows);
 		// The text of the ten values: '1'..'5' and 'row 1'..'row 5'.
 		assert(answer.bytes == 30, "The text of the ten values adds up to 30 bytes, and the size says %d", answer.bytes);
 
 		// The size holds with the rows read: asking again changes nothing.
 		while (res.next()) (void)0;
-		sql::AnswerSize after = res.answer_size();
+		sql::AnswerSize after = res.answer_size()!!;
 		assert(after.rows == 5 && after.bytes == 30, "The size of the answer does not change with the rows read");
 	};
 }

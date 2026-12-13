@@ -88,18 +88,22 @@ fn Rows{Row}? collect_rows(sql::Connection conn, String command, args...) <Row>
 	// elements as well, whose count the size of the answer does not tell.
 	// A driver that cannot tell keeps the page the answer starts in.
 	sz block_size = ROWS_PAGE_SIZE;
-	sql::AnswerSize answer = res.answer_size();
-	if (answer.rows > 0 && answer.bytes > 0)
+	sz expected_rows = 0;
+	if (try answer = res.answer_size())
 	{
-		sz values = answer.rows * res.num_columns();
-		block_size = answer.rows * Row::size
-			+ 2 * answer.bytes + values * 24 + 64 * mem::KB;
+		expected_rows = answer.rows;
+		if (answer.rows > 0 && answer.bytes > 0)
+		{
+			sz values = answer.rows * res.num_columns();
+			block_size = answer.rows * Row::size
+				+ 2 * answer.bytes + values * 24 + 64 * mem::KB;
+		}
 	}
 
 	Rows{Row} out;
 	out.block.init(mem, block_size);
 
-	List{Row}? read = scan_result_in{Row}((Allocator)&out.block, res, answer.rows);
+	List{Row}? read = scan_result_in{Row}((Allocator)&out.block, res, expected_rows);
 	if (catch err = read)
 	{
 		// Nothing of the answer is kept when it could not be read whole.

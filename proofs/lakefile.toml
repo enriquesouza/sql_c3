@@ -1,0 +1,10 @@
+name = "SqlSpec"
+version = "0.1.0"
+defaultTargets = ["SqlSpec", "gen_vectors"]
+
+[[lean_lib]]
+name = "SqlSpec"
+
+[[lean_exe]]
+name = "gen_vectors"
+root = "GenVectors"

@@ -194,9 +194,9 @@ fn void test_sqlite_scan_too_many_destinations() @test
 		defer res.close();
 		assert(res.next(), "Expected at least one row, got none");
 
-		assert(res.column_name(0) == "only_column", "The column should be named only_column, was '%s'", res.column_name(0));
-		assert(res.column_index("only_column") == 0, "only_column should be column 0");
-		assert(res.column_index("missing") == -1, "A missing column should answer -1");
+		assert((res.column_name(0) ?? "") == "only_column", "The column should be named only_column, was '%s'", res.column_name(0) ?? "");
+		assert(res.column_index("only_column")!! == 0, "only_column should be column 0");
+		assert(!@ok(res.column_index("missing")), "A missing column should answer NOT_FOUND");
 
 		// Scanning a column that the result does not have is refused.
 		int value;

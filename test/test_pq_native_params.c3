@@ -52,12 +52,12 @@ fn void test_a_timestamp_keeps_its_microseconds() @test
 		DateTime taken = datetime::from_time((Time)1709209845123456);
 		StampRow row = sql::query_row_in{StampRow}(tmem, conn,
 			`SELECT $1::timestamptz AS stamp, $2::bigint AS whole, $3::float8 AS real, $4::text AS text`,
-			taken, 42L, 3.5, "alugue")!!;
+			taken, 42L, 3.5, "example")!!;
 
 		assert(row.stamp.time == taken.time, "the microseconds of the timestamp survive the bind");
 		assert(row.whole == 42, "a whole number beside a native parameter binds");
 		assert(row.real == 3.5, "a real number binds exactly");
-		assert(row.text == "alugue", "a text beside a native parameter binds");
+		assert(row.text == "example", "a text beside a native parameter binds");
 	};
 }
 
@@ -193,7 +193,7 @@ fn void test_a_null_native_parameter_is_sql_null() @test
 	};
 }
 
-struct ConflictRow
+struct OverlapRow
 {
 	bool exists;
 }
@@ -209,20 +209,20 @@ fn void test_a_native_timestamp_compares_against_a_timestamp_column() @test
 	{
 		sql::Connection conn = sql::open("postgres", connection_string())!!;
 		defer conn.close();
-		(void)conn.exec(`CREATE TEMP TABLE sql_c3_conflict (id bigint, listing_id bigint, check_in_date timestamp, check_out_date timestamp, is_active bool, created_at timestamp DEFAULT now())`)!!;
-		DateTime check_in = datetime::at(2040, Month.AUGUST, 4, 9);
-		DateTime check_out = datetime::at(2040, Month.AUGUST, 6, 18);
-		(void)conn.exec(`INSERT INTO sql_c3_conflict (id, listing_id, check_in_date, check_out_date, is_active) VALUES ($1, $2, $3, $4, $5)`, 1L, 6L, check_in, check_out, false)!!;
+		(void)conn.exec(`CREATE TEMP TABLE sql_c3_windows (id bigint, starts_at timestamp, ends_at timestamp)`)!!;
+		DateTime window_start = datetime::at(2040, Month.AUGUST, 4, 9);
+		DateTime window_end = datetime::at(2040, Month.AUGUST, 6, 18);
+		(void)conn.exec(`INSERT INTO sql_c3_windows (id, starts_at, ends_at) VALUES ($1, $2, $3)`, 1L, window_start, window_end)!!;
 
-		ConflictRow same = sql::query_row_in{ConflictRow}(tmem, conn,
-			`SELECT EXISTS (SELECT 1 FROM sql_c3_conflict WHERE listing_id = $1 AND $2 < check_out_date AND $3 > check_in_date AND id <> $4 AND (is_active = true OR created_at > now() - make_interval(hours => $5::int)))`,
-			6L, check_in, check_out, 0L, 1L)!!;
-		assert(same.exists, "a native timestamp window conflicts with the row it was written from");
+		OverlapRow same = sql::query_row_in{OverlapRow}(tmem, conn,
+			`SELECT EXISTS (SELECT 1 FROM sql_c3_windows WHERE $1 < ends_at AND $2 > starts_at)`,
+			window_start, window_end)!!;
+		assert(same.exists, "a native timestamp window overlaps the row it was written from");
 
-		ConflictRow apart = sql::query_row_in{ConflictRow}(tmem, conn,
-			`SELECT EXISTS (SELECT 1 FROM sql_c3_conflict WHERE listing_id = $1 AND $2 < check_out_date AND $3 > check_in_date AND id <> $4 AND (is_active = true OR created_at > now() - make_interval(hours => $5::int)))`,
-			6L, check_out, datetime::at(2040, Month.AUGUST, 8, 12), 0L, 1L)!!;
-		assert(!apart.exists, "a window that starts when the row ends does not conflict");
+		OverlapRow apart = sql::query_row_in{OverlapRow}(tmem, conn,
+			`SELECT EXISTS (SELECT 1 FROM sql_c3_windows WHERE $1 < ends_at AND $2 > starts_at)`,
+			window_end, datetime::at(2040, Month.AUGUST, 8, 12))!!;
+		assert(!apart.exists, "a window that starts when the row ends does not overlap");
 	};
 }
 
@@ -232,15 +232,15 @@ fn void test_a_native_timestamp_casts_to_text() @test
 	{
 		sql::Connection conn = sql::open("postgres", connection_string())!!;
 		defer conn.close();
-		DateTime check_in = datetime::at(2040, Month.AUGUST, 4, 9);
-		TextRow row = sql::query_row_in{TextRow}(tmem, conn, `SELECT $1::text AS text`, check_in)!!;
+		DateTime window_start = datetime::at(2040, Month.AUGUST, 4, 9);
+		TextRow row = sql::query_row_in{TextRow}(tmem, conn, `SELECT $1::text AS text`, window_start)!!;
 		assert(row.text.contains("2040-08-04 09:00:00"), "a native timestamp casts to its text: %s", row.text);
 	};
 }
 
-fn ConflictRow conflict_via_forward(sql::Connection conn, String sql_text, args...)
+fn OverlapRow overlap_via_forward(sql::Connection conn, String sql_text, args...)
 {
-	return sql::query_row_in{ConflictRow}(tmem, conn, sql_text, ...args)!!;
+	return sql::query_row_in{OverlapRow}(tmem, conn, sql_text, ...args)!!;
 }
 
 fn void test_a_native_timestamp_survives_a_varargs_forward() @test
@@ -249,13 +249,13 @@ fn void test_a_native_timestamp_survives_a_varargs_forward() @test
 	{
 		sql::Connection conn = sql::open("postgres", connection_string())!!;
 		defer conn.close();
-		(void)conn.exec(`CREATE TEMP TABLE sql_c3_conflict (id bigint, listing_id bigint, check_in_date timestamp, check_out_date timestamp, is_active bool, created_at timestamp DEFAULT now())`)!!;
-		DateTime check_in = datetime::at(2040, Month.AUGUST, 4, 9);
-		DateTime check_out = datetime::at(2040, Month.AUGUST, 6, 18);
-		(void)conn.exec(`INSERT INTO sql_c3_conflict (id, listing_id, check_in_date, check_out_date, is_active) VALUES ($1, $2, $3, $4, $5)`, 1L, 6L, check_in, check_out, false)!!;
-		String sql_text = `SELECT EXISTS (SELECT 1 FROM sql_c3_conflict WHERE listing_id = $1 AND $2 < check_out_date AND $3 > check_in_date AND id <> $4 AND (is_active = true OR created_at > now() - make_interval(hours => $5::int)))`;
-		ConflictRow same = conflict_via_forward(conn, sql_text, 6L, check_in, check_out, 0L, 1L);
-		assert(same.exists, "a native timestamp window conflicts through a varargs forward");
+		(void)conn.exec(`CREATE TEMP TABLE sql_c3_windows (id bigint, starts_at timestamp, ends_at timestamp)`)!!;
+		DateTime window_start = datetime::at(2040, Month.AUGUST, 4, 9);
+		DateTime window_end = datetime::at(2040, Month.AUGUST, 6, 18);
+		(void)conn.exec(`INSERT INTO sql_c3_windows (id, starts_at, ends_at) VALUES ($1, $2, $3)`, 1L, window_start, window_end)!!;
+		String sql_text = `SELECT EXISTS (SELECT 1 FROM sql_c3_windows WHERE $1 < ends_at AND $2 > starts_at)`;
+		OverlapRow same = overlap_via_forward(conn, sql_text, window_start, window_end);
+		assert(same.exists, "a native timestamp window overlaps through a varargs forward");
 	};
 }
 
@@ -268,22 +268,22 @@ struct SeenRow
 	bool eq_ts_literal;
 }
 
-fn void test_the_exact_app_seen_query() @test
+fn void test_a_native_timestamp_compares_against_literals() @test
 {
 	@pool()
 	{
 		sql::Connection conn = sql::open("postgres", connection_string())!!;
 		defer conn.close();
-		DateTime check_in = datetime::at(2040, Month.AUGUST, 4, 9);
+		DateTime window_start = datetime::at(2040, Month.AUGUST, 4, 9);
 		SeenRow seen = sql::query_row_in{SeenRow}(tmem, conn,
 			`SELECT $1::text AS text, ($1 = TIMESTAMPTZ '2040-08-04 09:00:00+00') AS same_as_tz_literal, ($1 < TIMESTAMPTZ '2040-08-06 18:00:00+00') AS lt_tz_literal, ($1 < TIMESTAMP '2040-08-06 18:00:00') AS lt_ts_literal, ($1 = TIMESTAMP '2040-08-04 09:00:00') AS eq_ts_literal`,
-			check_in)!!;
+			window_start)!!;
 		assert(seen.same_as_tz_literal, "the native param equals the timestamptz literal");
 		assert(seen.lt_ts_literal, "the native param is less than the timestamp literal");
 	};
 }
 
-fn void test_the_seen_query_through_a_pool() @test
+fn void test_a_native_timestamp_compares_against_literals_through_a_pool() @test
 {
 	@pool()
 	{
@@ -291,10 +291,10 @@ fn void test_the_seen_query_through_a_pool() @test
 		defer (void)pool.free();
 		sql::Connection conn = pool.acquire()!!;
 		defer (void)pool.release(conn);
-		DateTime check_in = datetime::at(2040, Month.AUGUST, 4, 9);
+		DateTime window_start = datetime::at(2040, Month.AUGUST, 4, 9);
 		SeenRow seen = sql::query_row_in{SeenRow}(tmem, conn,
 			`SELECT $1::text AS text, ($1 = TIMESTAMPTZ '2040-08-04 09:00:00+00') AS same_as_tz_literal, ($1 < TIMESTAMPTZ '2040-08-06 18:00:00+00') AS lt_tz_literal, ($1 < TIMESTAMP '2040-08-06 18:00:00') AS lt_ts_literal, ($1 = TIMESTAMP '2040-08-04 09:00:00') AS eq_ts_literal`,
-			check_in)!!;
+			window_start)!!;
 		assert(seen.same_as_tz_literal, "the native param equals the timestamptz literal through a pool");
 	};
 }

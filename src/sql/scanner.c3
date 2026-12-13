@@ -18,7 +18,7 @@ attrmacro @SqlOmit = @tag("sql_omit", true);
 // Reads a JSONB (or JSON text) column into a native struct or Object* field,
 // parsing the cell through json_c3 inside the reflection — the app never calls
 // json. The field is one column leaf, not a struct walked field by field:
-//     PricesDocument prices @SqlJsonb;
+//     ItemDetails details @SqlJsonb;
 //     Object* payload;            // Object* is inferred, no tag needed
 attrmacro @SqlJsonb = @tag("sql_jsonb", true);
 
@@ -158,13 +158,11 @@ fn void? convert_timestamp(Allocator allocator, String raw, bool is_null, any de
 		return;
 	}
 
-	bool has_tz = false;
-	int tz = 0;
-	DateTime wall = parse_timestamp(raw, &has_tz, &tz)!;
+	ParsedTimestamp parsed = parse_timestamp(raw)!;
 	$if Ts == TzDateTime:
-		store{TzDateTime}(allocator, wall.with_gmt_offset(tz), false, dest)!;
+		store{TzDateTime}(allocator, parsed.wall.with_gmt_offset(parsed.tz_seconds.get() ?? 0), false, dest)!;
 	$else
-		store{DateTime}(allocator, wall, false, dest)!;
+		store{DateTime}(allocator, parsed.wall, false, dest)!;
 	$endif
 }
 
@@ -346,9 +344,7 @@ fn void? convert_value_in(Allocator allocator, String raw, bool is_null, any des
 		}
 		scannable = (Scannable)any_make(*slot, t.inner);
 	}
-	ZString copy = raw.zstr_copy(allocator);
-	defer alloc::free(allocator, copy);
-	if (catch err = scannable.decode(copy))
+	if (catch err = scannable.decode(raw))
 	{
 		if (allocated)
 		{

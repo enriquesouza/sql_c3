@@ -63,9 +63,9 @@ struct Counter
 	bool decoded;
 }
 
-fn void? Counter.decode(&self, ZString raw_value) @dynamic
+fn void? Counter.decode(&self, String raw_value) @dynamic
 {
-	self.count = raw_value.str_view().to_long()!;
+	self.count = raw_value.to_long()!;
 	self.decoded = true;
 }
 

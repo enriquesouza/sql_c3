@@ -38,7 +38,7 @@ struct Sample
 	// Not columns: they have to be left untouched.
 	int skip;
 	int limit;
-	String operator_cpf;
+	String extra_note;
 	List{int} bookmarks;
 }
 
@@ -57,11 +57,11 @@ fn void test_query_rows() @test
 			only_date date, nums integer[], tags text[], big bigint[],
 			small smallint[], moments timestamp[], numbers bigint[], names text[])`)!!;
 
-		String expected_description = "Sala comercial para locação na Rua Rio de Janeiro, uma das avenidas mais valorizadas de Rio Branco - AC (bairro Dom Giocondo).";
+		String expected_description = "A sturdy blue widget with a crème finish, sold at the café on Augusta Street, one of the busiest streets of Lisbon (Baixa district).";
 		// Arrays are bound as their text, which the server parses.
 		conn.exec(`INSERT INTO sql_c3_test VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
 			(long)11686564,
-			"Imóvel em Dom Giocondo, Rio Branco - AC",
+			"Blue Widget № 7, Café Crème - Lisbon",
 			expected_description,
 			2800.0,
 			"2026-08-14 04:26:52.033561",
@@ -74,7 +74,7 @@ fn void test_query_rows() @test
 			"{1,-2,3}",
 			`{"2026-08-14 04:26:52","2026-12-01 00:00:00"}`,
 			"{4,5}",
-			`{"um","dois"}`)!!;
+			`{"one","two"}`)!!;
 
 		// The columns come in the reverse order of the fields.
 		List{Sample} rows = sql::query_rows{Sample}(conn,
@@ -83,7 +83,7 @@ fn void test_query_rows() @test
 
 		Sample row = rows[0];
 		assert(row.id == 11686564, "id should be 11686564, was %d", row.id);
-		assert(row.title == "Imóvel em Dom Giocondo, Rio Branco - AC", "title is '%s'", row.title);
+		assert(row.title == "Blue Widget № 7, Café Crème - Lisbon", "title is '%s'", row.title);
 
 		assert(row.description != null, "description should have been allocated");
 		assert(*row.description == expected_description, "description is '%s'", *row.description);
@@ -116,11 +116,11 @@ fn void test_query_rows() @test
 			"moments should be two instants, the second is %d", (long)row.moments[1].time);
 		assert(row.numbers.size == 2 && row.numbers[0] == 4 && row.numbers[1] == 5, "numbers should hold 4 and 5, holds %d", (long)row.numbers.size);
 		assert(row.names != null, "names should have been allocated");
-		assert((*row.names).size == 2 && (*row.names)[0] == "um" && (*row.names)[1] == "dois", "names should hold um and dois, holds %d", (long)(*row.names).size);
+		assert((*row.names).size == 2 && (*row.names)[0] == "one" && (*row.names)[1] == "two", "names should hold one and two, holds %d", (long)(*row.names).size);
 
 		// The fields that are not columns are left untouched.
 		assert(row.skip == 0 && row.limit == 0, "skip and limit have no column");
-		assert(row.operator_cpf.len == 0, "operator_cpf has no column");
+		assert(row.extra_note.len == 0, "extra_note has no column");
 		assert(row.bookmarks.len() == 0, "bookmarks cannot be scanned, and has no column");
 
 		// The rows are on the heap: the test releases them, by pointer.
@@ -593,17 +593,18 @@ fn int try_parsers(String text)
 {
 	int produced = 0;
 
-	bool has_tz = false;
-	int tz = 0;
-	DateTime? timestamp = sql::parse_timestamp(text, &has_tz, &tz);
-	if (try t = timestamp)
+	if (try parsed = sql::parse_timestamp(text))
 	{
+		DateTime t = parsed.wall;
 		produced++;
 		// A date and a time that exist.
 		assert(t.day >= 1 && (int)t.day <= sql::days_in_month((int)t.year, (int)t.month.ordinal + 1),
 			"The parser read '%s' as a date that does not exist", text);
 		assert(t.hour < 24 && t.min < 60 && t.sec < 60, "The parser read '%s' as a time that does not exist", text);
-		assert(!has_tz || (tz >= -12 * 3600 && tz <= 14 * 3600), "The parser read '%s' with an offset of %d seconds", text, tz);
+		if (try tz = parsed.tz_seconds.get())
+		{
+			assert(tz >= -12 * 3600 && tz <= 14 * 3600, "The parser read '%s' with an offset of %d seconds", text, tz);
+		}
 		// The instant gives the same calendar fields back.
 		DateTime back = datetime::from_time(t.time);
 		assert(back.year == t.year && back.month == t.month && back.day == t.day
@@ -897,12 +898,12 @@ fn void test_lists_of_every_element_type() @test
 		// Two rows: one with every array filled, and one with every array NULL.
 		String cmd = `SELECT '{1,-2,3}'::smallint[] AS shorts, '{35,5986,5988}'::int[] AS ints, '{4,5}'::bigint[] AS longs,
 			'{1.5,-2.25}'::float8[] AS doubles, '{0.5,0.25}'::float4[] AS floats, '{t,f,true,false}'::bool[] AS flags,
-			'{"a b","c\"d","","NULL"}'::text[] AS texts, '{"um","dois"}'::text[] AS ztexts,
+			'{"a b","c\"d","","NULL"}'::text[] AS texts, '{"one","two"}'::text[] AS ztexts,
 			'{"2026-08-14 04:26:52","2026-12-01 00:00:00"}'::timestamp[] AS moments,
 			'{"2026-01-05 10:20:30+00","2026-12-01T10:20:30Z"}'::timestamptz[] AS instants,
 			'{1234,567}'::text[] AS prices, '{42,43}'::text[] AS codes,
 			'{35,5986,5988}'::int[] AS p_ints, '{4,5}'::bigint[] AS p_longs, '{1.5,-2.25}'::float8[] AS p_doubles,
-			'{t,f,true,false}'::bool[] AS p_flags, '{"a b","c\"d","","NULL"}'::text[] AS p_texts, '{"um","dois"}'::text[] AS p_ztexts,
+			'{t,f,true,false}'::bool[] AS p_flags, '{"a b","c\"d","","NULL"}'::text[] AS p_texts, '{"one","two"}'::text[] AS p_ztexts,
 			'{"2026-08-14 04:26:52","2026-12-01 00:00:00"}'::timestamp[] AS p_moments,
 			'{"2026-01-05 10:20:30+00","2026-12-01T10:20:30Z"}'::timestamptz[] AS p_instants, '{42,43}'::text[] AS p_codes,
 			'{7,8}'::bigint[] AS p_longs_slice, '{"x","y"}'::text[] AS p_texts_slice
@@ -924,7 +925,7 @@ fn void test_lists_of_every_element_type() @test
 		assert(row.flags.size == 4 && row.flags[0] && !row.flags[1] && row.flags[2] && !row.flags[3], "flags is not {t,f,true,false}");
 		assert(row.texts.size == 4 && row.texts[0] == "a b" && row.texts[1] == "c\"d" && row.texts[2] == "" && row.texts[3] == "NULL",
 			"texts should hold four strings, holds %d", (long)row.texts.size);
-		assert(row.ztexts.size == 2 && row.ztexts[0].str_view() == "um" && row.ztexts[1].str_view() == "dois", "ztexts should hold um and dois");
+		assert(row.ztexts.size == 2 && row.ztexts[0].str_view() == "one" && row.ztexts[1].str_view() == "two", "ztexts should hold one and two");
 		// Instants in microseconds since the epoch.
 		assert(row.moments.size == 2 && row.moments[0].time == (Time)1786681612000000 && row.moments[1].time == (Time)1796083200000000,
 			"moments should be two instants, the second is %d", (long)row.moments[1].time);
@@ -944,8 +945,8 @@ fn void test_lists_of_every_element_type() @test
 		assert(row.p_texts != null && (*row.p_texts).size == 4 && (*row.p_texts)[0] == "a b" && (*row.p_texts)[1] == "c\"d"
 			&& (*row.p_texts)[2] == "" && (*row.p_texts)[3] == "NULL",
 			"p_texts should hold four strings, holds %d", (long)(*row.p_texts).size);
-		assert(row.p_ztexts != null && (*row.p_ztexts).size == 2 && (*row.p_ztexts)[0].str_view() == "um" && (*row.p_ztexts)[1].str_view() == "dois",
-			"p_ztexts should hold um and dois");
+		assert(row.p_ztexts != null && (*row.p_ztexts).size == 2 && (*row.p_ztexts)[0].str_view() == "one" && (*row.p_ztexts)[1].str_view() == "two",
+			"p_ztexts should hold one and two");
 		assert(row.p_moments != null && (*row.p_moments).size == 2 && (*row.p_moments)[0].time == (Time)1786681612000000,
 			"p_moments should be two instants, the first is %d", (long)(*row.p_moments)[0].time);
 		assert(row.p_instants != null && (*row.p_instants).size == 2 && (*row.p_instants)[1].time == (Time)1796120430000000
@@ -1052,15 +1053,15 @@ fn void test_scan_row_refills_a_list() @test
 		sql::Connection conn = sql::open("postgres", connection_string())!!;
 		defer conn.close();
 
-		Result res = conn.query(`SELECT 1::bigint AS id, '{4,5}'::bigint[] AS numbers, '{"um","dois"}'::text[] AS names
-			UNION ALL SELECT 2::bigint, '{6}'::bigint[], '{"tres"}'::text[]`)!!;
+		Result res = conn.query(`SELECT 1::bigint AS id, '{4,5}'::bigint[] AS numbers, '{"one","two"}'::text[] AS names
+			UNION ALL SELECT 2::bigint, '{6}'::bigint[], '{"three"}'::text[]`)!!;
 		defer res.close();
 
 		Refilled row;
 		assert(res.next(), "Expected the first row, got none");
 		sql::scan_row{Refilled}(res, &row)!!;
 		assert(row.id == 1 && row.numbers.size == 2 && row.numbers[0] == 4 && row.numbers[1] == 5, "The first read should hold 4 and 5");
-		assert(row.names != null && (*row.names).size == 2 && (*row.names)[0] == "um" && (*row.names)[1] == "dois", "The first read should hold um and dois");
+		assert(row.names != null && (*row.names).size == 2 && (*row.names)[0] == "one" && (*row.names)[1] == "two", "The first read should hold one and two");
 
 		// The second row goes into the same struct: the list keeps its storage,
 		// and the pointer its list.
@@ -1070,7 +1071,7 @@ fn void test_scan_row_refills_a_list() @test
 		assert(row.id == 2, "id should be 2, was %d", row.id);
 		assert(row.numbers.size == 1 && row.numbers[0] == 6, "The second read should hold 6 alone, holds %d", (long)row.numbers.size);
 		assert(row.names == list, "The list behind the pointer should be the one of the first read");
-		assert((*row.names).size == 1 && (*row.names)[0] == "tres", "The second read should hold tres alone, holds %d", (long)(*row.names).size);
+		assert((*row.names).size == 1 && (*row.names)[0] == "three", "The second read should hold three alone, holds %d", (long)(*row.names).size);
 
 		sql::@free_scanned(row);
 	};
@@ -1140,9 +1141,9 @@ fn void test_free_scanned_leaves_what_it_cannot_read() @test
 // nothing but the number.
 typedef Refusing = long;
 
-fn void? Refusing.decode(&self, ZString raw_value) @dynamic
+fn void? Refusing.decode(&self, String raw_value) @dynamic
 {
-	long? value = raw_value.str_view().to_long();
+	long? value = raw_value.to_long();
 	if (catch err = value)
 	{
 		// The fault of a text that is not a value of the type.
@@ -1160,15 +1161,15 @@ struct Kept
 	String text;
 }
 
-fn void? Kept.decode(&self, ZString raw_value) @dynamic
+fn void? Kept.decode(&self, String raw_value) @dynamic
 {
-	long? cents = raw_value.str_view().to_long();
+	long? cents = raw_value.to_long();
 	if (catch err = cents)
 	{
 		return err~;
 	}
 	self.cents = cents;
-	self.text = raw_value.str_view().copy(mem);
+	self.text = raw_value.copy(mem);
 }
 
 // Arrays of the two, as a list and as a slice.

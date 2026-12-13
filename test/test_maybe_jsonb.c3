@@ -33,9 +33,9 @@ fn void test_the_maybe_jsonb_reads_absent_and_present() @test
 		defer conn.close();
 
 		MaybeJsonbRow row = sql::query_row_in{MaybeJsonbRow}(tmem, conn,
-			`SELECT 7 AS id, '{"count":3,"label":"três"}'::jsonb AS doc`)!!;
+			`SELECT 7 AS id, '{"count":3,"label":"café"}'::jsonb AS doc`)!!;
 		assert(maybe_c3::get_the_value(row.doc).count == 3, "a filled jsonb cell reads present and parsed");
-		assert(maybe_c3::get_the_value(row.doc).label == "três", "the parsed jsonb keeps its text");
+		assert(maybe_c3::get_the_value(row.doc).label == "café", "the parsed jsonb keeps its text");
 
 		MaybeJsonbRow empty_row = sql::query_row_in{MaybeJsonbRow}(tmem, conn,
 			`SELECT 8 AS id, NULL::jsonb AS doc`)!!;

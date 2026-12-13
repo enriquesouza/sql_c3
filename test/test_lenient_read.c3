@@ -38,22 +38,21 @@ const long BOTTOM_OF_LONG = -9223372036854775807 - 1;
 
 fn void test_to_long_saturating() @test
 {
-	bool parsed = false;
-	assert(sql::to_long_saturating("42", &parsed) == 42 && parsed, "42 reads as 42");
-	assert(sql::to_long_saturating("0", &parsed) == 0 && parsed, "0 reads as 0, and was read");
-	assert(sql::to_long_saturating("+7", &parsed) == 7 && parsed, "A sign leads");
-	assert(sql::to_long_saturating("-7", &parsed) == -7 && parsed, "A negative sign leads");
-	assert(sql::to_long_saturating("12abc", &parsed) == 12 && parsed, "Leading digits only");
-	assert(sql::to_long_saturating("9223372036854775807", &parsed) == TOP_OF_LONG && parsed, "The greatest long reads as itself");
+	assert(sql::to_long_saturating("42")!! == 42, "42 reads as 42");
+	assert(sql::to_long_saturating("0")!! == 0, "0 reads as 0, and was read");
+	assert(sql::to_long_saturating("+7")!! == 7, "A sign leads");
+	assert(sql::to_long_saturating("-7")!! == -7, "A negative sign leads");
+	assert(sql::to_long_saturating("12abc")!! == 12, "Leading digits only");
+	assert(sql::to_long_saturating("9223372036854775807")!! == TOP_OF_LONG, "The greatest long reads as itself");
 
-	assert(sql::to_long_saturating("9223372036854775808", &parsed) == TOP_OF_LONG && parsed, "One past the top is clamped to the top");
-	assert(sql::to_long_saturating("99999999999999999999", &parsed) == TOP_OF_LONG && parsed, "Far past the top is clamped to the top");
-	assert(sql::to_long_saturating("-9223372036854775808", &parsed) == BOTTOM_OF_LONG && parsed, "The smallest long reads as itself");
-	assert(sql::to_long_saturating("-99999999999999999999", &parsed) == BOTTOM_OF_LONG && parsed, "Far past the bottom is clamped to the bottom");
+	assert(sql::to_long_saturating("9223372036854775808")!! == TOP_OF_LONG, "One past the top is clamped to the top");
+	assert(sql::to_long_saturating("99999999999999999999")!! == TOP_OF_LONG, "Far past the top is clamped to the top");
+	assert(sql::to_long_saturating("-9223372036854775808")!! == BOTTOM_OF_LONG, "The smallest long reads as itself");
+	assert(sql::to_long_saturating("-99999999999999999999")!! == BOTTOM_OF_LONG, "Far past the bottom is clamped to the bottom");
 
-	assert(sql::to_long_saturating("", &parsed) == 0 && !parsed, "An empty text reads as nothing");
-	assert(sql::to_long_saturating("-", &parsed) == 0 && !parsed, "A lone sign reads as nothing");
-	assert(sql::to_long_saturating("x", &parsed) == 0 && !parsed, "A text without digits reads as nothing");
+	assert(!@ok(sql::to_long_saturating("")), "An empty text reads as nothing");
+	assert(!@ok(sql::to_long_saturating("-")), "A lone sign reads as nothing");
+	assert(!@ok(sql::to_long_saturating("x")), "A text without digits reads as nothing");
 }
 
 // ---------------------------------------------------------------------------

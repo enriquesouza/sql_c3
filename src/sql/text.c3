@@ -1,63 +1,75 @@
 module sql;
 
+import std::collections::maybe;
 import std::time;
 import std::time::datetime;
 
-// ---------------------------------------------------------------------------
-// Text of a column that is not a plain number
-//
-// Every driver hands the text of a column over to the scanner. These parsers
-// turn the text of timestamps, and of PostgreSQL arrays, into values. They are
-// written to be safe on any input: they read within bounds, and answer
-// PARSE_ERROR instead of a value when the text is not what they expect.
-// ---------------------------------------------------------------------------
-
-// Reads a decimal integer of min_digits to max_digits digits, starting at *i.
-// Answers false, and leaves *i alone, when there are fewer than min_digits.
-fn bool read_int(String s, sz* i, int min_digits, int max_digits, int* out)
+fn int? read_int(String s, sz* i, int min_digits, int max_digits)
 {
 	sz start = *i;
-	sz end = start;
-	while (end < s.len && end - start < max_digits && s[end].is_digit()) end++;
-	if (end - start < min_digits) return false;
-	if (end == start)
+	if (start < 0)
 	{
-		*i = end;
-		*out = 0;
-		return true;
+		return PARSE_ERROR~;
 	}
-	int? value = s[start : end - start].to_int();
+	sz count = 0;
+	if (start < s.len && max_digits > 0)
+	{
+		sz avail = s.len - start;
+		if (avail > (sz)max_digits)
+		{
+			avail = (sz)max_digits;
+		}
+		foreach (c : s[start : avail])
+		{
+			if (!c.is_digit())
+			{
+				break;
+			}
+			count++;
+		}
+	}
+	if (count < min_digits)
+	{
+		return PARSE_ERROR~;
+	}
+	if (count == 0)
+	{
+		*i = start;
+		return 0;
+	}
+	int? value = s[start : count].to_int();
 	if (catch value)
+	{
+		return PARSE_ERROR~;
+	}
+	*i = start + count;
+	return value;
+}
+
+fn bool is_decimal_integer(String text)
+{
+	if (text.len == 0)
 	{
 		return false;
 	}
-	*i = end;
-	*out = value;
-	return true;
-}
-
-// Whether `text` is a decimal integer and nothing else: an optional sign, and
-// digits. The conversion of the standard library takes more than a column
-// value ever holds — "0x10" is read as hexadecimal, " 42 " with spaces around
-// it — and would take them silently. A value the server wrote is digits, so
-// anything else is malformed, and is refused.
-fn bool is_decimal_integer(String text)
-{
-	sz i = 0;
-	if (i < text.len && (text[i] == '-' || text[i] == '+')) i++;
-	if (i >= text.len) return false;
-	while (i < text.len)
+	String digits = text;
+	if (text[0] == '-' || text[0] == '+')
 	{
-		if (!text[i].is_digit()) return false;
-		i++;
+		if (text.len == 1)
+		{
+			return false;
+		}
+		digits = text[1..];
+	}
+	foreach (c : digits)
+	{
+		if (!c.is_digit())
+		{
+			return false;
+		}
 	}
 	return true;
 }
-
-// The bounds of a long, spelled out: the compiler answers no long.max and
-// no long.min to ask of the type.
-const long LONG_MAX_VALUE = long::max;
-const long LONG_MIN_VALUE = long::min;
 
 <*
 	Reads the long that `text` starts with, with the semantics of `strtoll`:
@@ -65,60 +77,150 @@ const long LONG_MIN_VALUE = long::min;
 	is no digit ends the read. It is locale-free, and a value that does not
 	fit a long is clamped to its bounds instead of refused.
 
-	`*parsed` says whether there was a number to read at all: an empty text,
-	a lone sign, or a text that starts with anything else, reads as zero with
-	`*parsed` left false. This is the piece of the unwrap-or-default policy
+	An empty text, a lone sign, or a text that starts with anything else
+	answers `PARSE_ERROR~`. This is the piece of the unwrap-or-default policy
 	(the lenient doors, `parse_array_lenient` and `@scan_field_or_default`)
 	that reads a number of a column whose text may say more than a number.
 
 	@param text : "The text to read from"
-	@param parsed : "Set when the text starts with a signed run of digits"
-	@return "The value of the leading digits, clamped to the bounds of long, or zero when nothing was read"
+	@return "The value of the leading digits, clamped to the bounds of long"
+	@return? PARSE_ERROR : "The text does not start with a signed run of digits"
 *>
-fn long to_long_saturating(String text, bool* parsed)
+fn long? to_long_saturating(String text)
 {
-	*parsed = false;
-	sz i = 0;
-	bool negative = false;
-	if (i < text.len && (text[i] == '-' || text[i] == '+'))
+	if (text.len == 0)
 	{
-		negative = text[i] == '-';
-		i++;
+		return PARSE_ERROR~;
 	}
-	if (i >= text.len || !text[i].is_digit()) return 0;
-
-	// The greatest magnitude the sign allows: the greatest long for a
-	// positive number, and one more for a negative one, whose smallest
-	// value, minus long.min, no positive long holds. Held as an ulong.
-	long value = 0;
-	while (i < text.len && text[i].is_digit())
+	bool negative = text[0] == '-';
+	String digits = text;
+	sz sign_len = 0;
+	if (text[0] == '-' || text[0] == '+')
 	{
-		long digit = (long)(text[i] - '0');
-		if (negative)
+		if (text.len == 1)
 		{
-			value = value.sat_mul(10).sat_sub(digit);
+			return PARSE_ERROR~;
 		}
-		else
+		digits = text[1..];
+		sign_len = 1;
+	}
+	sz digit_count = 0;
+	foreach (c : digits)
+	{
+		if (!c.is_digit())
 		{
-			value = value.sat_mul(10).sat_add(digit);
+			break;
 		}
-		i++;
-		*parsed = true;
+		digit_count++;
+	}
+	if (digit_count == 0)
+	{
+		return PARSE_ERROR~;
+	}
+	long? value = text[:sign_len + digit_count].to_long();
+	if (catch err = value)
+	{
+		if (err == string::INTEGER_OVERFLOW)
+		{
+			if (negative)
+			{
+				return long::min;
+			}
+			return long::max;
+		}
+		return PARSE_ERROR~;
 	}
 	return value;
 }
 
-// The days of a month of the Gregorian calendar, which is the one PostgreSQL,
-// MySQL and SQLite count their dates in.
+fn bool is_leap_year(int year)
+{
+	return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+}
+
 fn int days_in_month(int year, int month)
 {
+	if (month < 1 || month > 12)
+	{
+		return 0;
+	}
 	Month m = Month::from_ordinal(month - 1);
-	bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-	if (m.leap && leap)
+	if (m.leap && is_leap_year(year))
 	{
 		return m.days + 1;
 	}
 	return m.days;
+}
+
+fn ushort year_day_of(int year, int month, int day)
+{
+	int total = day - 1;
+	foreach (m : Month::values[:month - 1])
+	{
+		total += m.days;
+		if (m.leap && is_leap_year(year))
+		{
+			total++;
+		}
+	}
+	return (ushort)total;
+}
+
+fn long days_from_civil(int year, int month, int day)
+{
+	long y = (long)year;
+	if (month <= 2)
+	{
+		y--;
+	}
+	long era;
+	if (y >= 0)
+	{
+		era = y / 400;
+	}
+	else
+	{
+		era = (y - 399) / 400;
+	}
+	long yoe = y - era * 400;
+	long m_adj;
+	if (month > 2)
+	{
+		m_adj = (long)month - 3;
+	}
+	else
+	{
+		m_adj = (long)month + 9;
+	}
+	long doy = (153 * m_adj + 2) / 5 + (long)day - 1;
+	long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+	return era * 146097 + doe - 719468;
+}
+
+fn DateTime build_datetime(int year, int month, int day, int hour, int minute, int sec, int usec)
+{
+	long days = days_from_civil(year, month, day);
+	long secs = days * 86400L + (long)hour * 3600L + (long)minute * 60L + (long)sec;
+	Time t = (Time)(secs * 1_000_000L + (long)usec);
+	int wday = (int)(((days + 3) % 7 + 7) % 7);
+	return {
+		.usec = usec,
+		.sec = (char)sec,
+		.min = (char)minute,
+		.hour = (char)hour,
+		.day = (char)day,
+		.month = Month::from_ordinal(month - 1),
+		.weekday = Weekday::from_ordinal(wday),
+		.year = year,
+		.year_day = year_day_of(year, month, day),
+		.time = t,
+	};
+}
+
+struct ParsedTimestamp
+{
+	DateTime wall;
+	Maybe{int} tz_seconds;
 }
 
 <*
@@ -134,20 +236,14 @@ fn int days_in_month(int year, int month)
 	microseconds are dropped. A date, or a time of day, that does not exist,
 	like February 30, is refused.
 
-	When the text carries an offset, has_tz is set and tz_seconds receives it.
-	Otherwise tz_seconds is 0, which is the offset of UTC.
+	When the text carries an offset, `tz_seconds` holds it.
 
 	@param s : "The text of the column"
-	@param has_tz : "Set when the text carries a time zone offset"
-	@param tz_seconds : "The time zone offset in seconds, east of UTC"
-	@return "The calendar fields of the date and time, as written"
+	@return "The calendar fields and optional time zone offset"
 	@return? PARSE_ERROR : "The text is not a date or a timestamp"
 *>
-fn DateTime? parse_timestamp(String s, bool* has_tz, int* tz_seconds)
+fn ParsedTimestamp? parse_timestamp(String s)
 {
-	*has_tz = false;
-	*tz_seconds = 0;
-
 	sz i = 0;
 	bool negative_year = false;
 	if (i < s.len && (s[i] == '-' || s[i] == '+'))
@@ -156,18 +252,27 @@ fn DateTime? parse_timestamp(String s, bool* has_tz, int* tz_seconds)
 		i++;
 	}
 
-	int year, month, day;
-	if (!read_int(s, &i, 1, 6, &year)) return PARSE_ERROR~;
-	if (i >= s.len || s[i] != '-') return PARSE_ERROR~;
+	int year = read_int(s, &i, 1, 6)!;
+	if (i >= s.len || s[i] != '-')
+	{
+		return PARSE_ERROR~;
+	}
 	i++;
-	if (!read_int(s, &i, 1, 2, &month)) return PARSE_ERROR~;
-	if (i >= s.len || s[i] != '-') return PARSE_ERROR~;
+	int month = read_int(s, &i, 1, 2)!;
+	if (i >= s.len || s[i] != '-')
+	{
+		return PARSE_ERROR~;
+	}
 	i++;
-	if (!read_int(s, &i, 1, 2, &day)) return PARSE_ERROR~;
-	if (negative_year) year = -year;
-	// Beyond the year 9999 the instant no longer fits the microseconds of a
-	// DateTime without turning around.
-	if (year > 9999) return PARSE_ERROR~;
+	int day = read_int(s, &i, 1, 2)!;
+	if (negative_year)
+	{
+		year = -year;
+	}
+	if (year < -9999 || year > 9999)
+	{
+		return PARSE_ERROR~;
+	}
 
 	int hour = 0;
 	int minute = 0;
@@ -176,78 +281,122 @@ fn DateTime? parse_timestamp(String s, bool* has_tz, int* tz_seconds)
 	bool has_time = false;
 	if (i < s.len)
 	{
-		// The time of day: " HH:MM:SS[.ffffff]"
-		if (s[i] != ' ' && s[i] != 'T') return PARSE_ERROR~;
+		if (s[i] != ' ' && s[i] != 'T')
+		{
+			return PARSE_ERROR~;
+		}
 		has_time = true;
 		i++;
-		if (!read_int(s, &i, 1, 2, &hour)) return PARSE_ERROR~;
-		if (i >= s.len || s[i] != ':') return PARSE_ERROR~;
+		hour = read_int(s, &i, 1, 2)!;
+		if (i >= s.len || s[i] != ':')
+		{
+			return PARSE_ERROR~;
+		}
 		i++;
-		if (!read_int(s, &i, 1, 2, &minute)) return PARSE_ERROR~;
-		if (i >= s.len || s[i] != ':') return PARSE_ERROR~;
+		minute = read_int(s, &i, 1, 2)!;
+		if (i >= s.len || s[i] != ':')
+		{
+			return PARSE_ERROR~;
+		}
 		i++;
-		if (!read_int(s, &i, 1, 2, &sec)) return PARSE_ERROR~;
+		sec = read_int(s, &i, 1, 2)!;
 
 		if (i < s.len && s[i] == '.')
 		{
 			i++;
-			sz digits = 0;
-			while (i < s.len && digits < 6 && s[i].is_digit())
+			if (i >= s.len)
 			{
-				usec = usec * 10 + (int)(s[i] - '0');
-				i++;
-				digits++;
+				return PARSE_ERROR~;
 			}
-			if (digits == 0) return PARSE_ERROR~;
-			// ".5" means 500000 microseconds
-			while (digits < 6)
+			sz frac_start = i;
+			foreach (c : s[frac_start..])
+			{
+				if (!c.is_digit())
+				{
+					break;
+				}
+				i++;
+			}
+			sz digits = i - frac_start;
+			if (digits == 0)
+			{
+				return PARSE_ERROR~;
+			}
+			sz used = min(digits, (sz)6);
+			int? parsed_usec = s[frac_start : used].to_int();
+			if (catch parsed_usec)
+			{
+				return PARSE_ERROR~;
+			}
+			usec = parsed_usec;
+			while (used < 6)
 			{
 				usec *= 10;
-				digits++;
+				used++;
 			}
-			// Digits beyond the microseconds are dropped.
-			while (i < s.len && s[i].is_digit()) i++;
 		}
 	}
 
+	Maybe{int} tz_seconds = {};
 	if (has_time && i < s.len && (s[i] == 'Z' || s[i] == 'z'))
 	{
-		// The Z of ISO 8601, which only follows a time of day: the time is UTC.
 		i++;
-		*has_tz = true;
+		tz_seconds.set(0);
 	}
-	if (i < s.len)
+	else if (i < s.len)
 	{
-		// The offset of the time zone: "[+-]HH[:MM[:SS]]"
-		if (s[i] != '+' && s[i] != '-') return PARSE_ERROR~;
-		int sign = s[i] == '-' ? -1 : 1;
+		if (s[i] != '+' && s[i] != '-')
+		{
+			return PARSE_ERROR~;
+		}
+		int sign = 1;
+		if (s[i] == '-')
+		{
+			sign = -1;
+		}
 		i++;
-		int tz_h, tz_m, tz_s;
-		if (!read_int(s, &i, 1, 2, &tz_h)) return PARSE_ERROR~;
-		tz_m = 0;
-		tz_s = 0;
+		int tz_h = read_int(s, &i, 1, 2)!;
+		int tz_m = 0;
+		int tz_s = 0;
 		if (i < s.len && s[i] == ':')
 		{
 			i++;
-			if (!read_int(s, &i, 2, 2, &tz_m)) return PARSE_ERROR~;
+			tz_m = read_int(s, &i, 2, 2)!;
 			if (i < s.len && s[i] == ':')
 			{
 				i++;
-				if (!read_int(s, &i, 2, 2, &tz_s)) return PARSE_ERROR~;
+				tz_s = read_int(s, &i, 2, 2)!;
 			}
 		}
-		*has_tz = true;
-		*tz_seconds = sign * (tz_h * 3600 + tz_m * 60 + tz_s);
+		if (tz_m > 59 || tz_s > 59)
+		{
+			return PARSE_ERROR~;
+		}
+		int offset = sign * (tz_h * 3600 + tz_m * 60 + tz_s);
+		if (offset < -12 * 3600 || offset > 14 * 3600)
+		{
+			return PARSE_ERROR~;
+		}
+		tz_seconds.set(offset);
 	}
-	if (i != s.len) return PARSE_ERROR~;
+	if (i != s.len)
+	{
+		return PARSE_ERROR~;
+	}
 
-	// The fields are checked before they reach `at`, whose contracts would
-	// otherwise panic at runtime.
-	if (month < 1 || month > 12 || day < 1 || day > days_in_month(year, month)) return PARSE_ERROR~;
-	if (hour > 23 || minute > 59 || sec > 59) return PARSE_ERROR~;
-	if (*tz_seconds < -12 * 3600 || *tz_seconds > 14 * 3600) return PARSE_ERROR~;
+	if (month < 1 || month > 12 || day < 1 || day > days_in_month(year, month))
+	{
+		return PARSE_ERROR~;
+	}
+	if (hour > 23 || minute > 59 || sec > 59)
+	{
+		return PARSE_ERROR~;
+	}
 
-	return datetime::at(year, Month::from_ordinal(month - 1), day, hour, minute, sec, usec);
+	return {
+		.wall = build_datetime(year, month, day, hour, minute, sec, usec),
+		.tz_seconds = tz_seconds,
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -260,51 +409,68 @@ fn DateTime? parse_timestamp(String s, bool* has_tz, int* tz_seconds)
 // for the control characters, and \ooo for any other byte.
 // ---------------------------------------------------------------------------
 
-// Skips the blanks that PostgreSQL allows around the elements of an array.
 fn sz skip_blanks(String s, sz i) <Ar>
 {
-	while (i < s.len && s[i].is_blank())
+	if (i < 0 || i >= s.len)
 	{
-		i++;
+		return i;
 	}
-	return i;
+	return s.len - s[i..].trim_left(" \t").len;
+}
+
+struct ArrayElement
+{
+	sz start;
+	sz end;
+	bool quoted;
 }
 
 <*
 	Finds the element that starts at `at`, after the blanks.
 
-	@param start : "Receives the position of the first character of the element, which is the opening quote of a quoted element"
-	@param quoted : "Receives whether the element is between quotes"
-	@return "The position right after the element: after its closing quote, or at the first blank or comma that follows it, or the end of the text"
+	@return "The element's start, end, and whether it is between quotes"
 	@return? PARSE_ERROR : "There is no element, a quoted element is not terminated, or an element without quotes has a character that only a quoted element can have"
 *>
-fn sz? find_array_element(String s, sz at, sz* start, bool* quoted) <Ar>
+fn ArrayElement? find_array_element(String s, sz at) <Ar>
 {
-	at = skip_blanks(s, at);
-	if (at >= s.len) return PARSE_ERROR~;
-	*start = at;
-	*quoted = s[at] == '"';
-	if (*quoted)
-	{
-		at++;
-		while (at < s.len && s[at] != '"')
-		{
-			// A backslash escapes the next character, a quote included.
-			if (s[at] == '\\' && at + 1 < s.len) at++;
-			at++;
-		}
-		if (at >= s.len) return PARSE_ERROR~;
-		return at + 1;
-	}
-
-	at += s[at..].index_of_chars(", \t") ?? (s.len - at);
-	// A quote, a brace or a backslash in an element without quotes shows that
-	// the text is an array of more than one dimension, or is damaged.
-	if (@ok(s[*start : at - *start].index_of_chars("\"{\\}")))
+	sz start = skip_blanks(s, at);
+	if (start < 0 || start >= s.len)
 	{
 		return PARSE_ERROR~;
 	}
-	return at;
+	if (s[start] == '"')
+	{
+		if (start + 1 >= s.len)
+		{
+			return PARSE_ERROR~;
+		}
+		bool escaped = false;
+		foreach (offset, c : s[start + 1..])
+		{
+			if (escaped)
+			{
+				escaped = false;
+				continue;
+			}
+			if (c == '\\')
+			{
+				escaped = true;
+				continue;
+			}
+			if (c == '"')
+			{
+				return { .start = start, .end = start + 1 + offset + 1, .quoted = true };
+			}
+		}
+		return PARSE_ERROR~;
+	}
+
+	sz end = start + (s[start..].index_of_chars(", \t") ?? (s.len - start));
+	if (@ok(s[start : end - start].index_of_chars("\"{\\}")))
+	{
+		return PARSE_ERROR~;
+	}
+	return { .start = start, .end = end, .quoted = false };
 }
 
 // Copies the text between the quotes of a quoted element, without the
@@ -323,34 +489,72 @@ fn String unquote_element(Allocator allocator, String quoted) <Ar>
 fn sz unescape_element(String text, char[] out) <Ar>
 {
 	sz len = 0;
-	for (sz i = 0; i < text.len; i++)
+	String rest = text;
+	while (try slash = rest.index_of_char('\\'))
 	{
-		char c = text[i];
-		if (c == '\\' && i + 1 < text.len)
+		if (slash > 0)
 		{
-			i++;
-			c = text[i];
-			if (c == 'b') c = '\b';
-			if (c == 'f') c = '\f';
-			if (c == 'n') c = '\n';
-			if (c == 'r') c = '\r';
-			if (c == 't') c = '\t';
-			if (c.is_odigit())
+			if (out.len > 0)
 			{
-				// An octal number of one to three digits: the byte itself.
-				int value = (int)c - '0';
-				sz digits = 1;
-				while (digits < 3 && i + 1 < text.len && text[i + 1].is_odigit())
-				{
-					i++;
-					value = value * 8 + (int)(text[i] - '0');
-					digits++;
-				}
-				c = (char)(value % 256);
+				out[len : slash] = rest[:slash];
 			}
+			len += slash;
 		}
-		if (out.len > 0) out[len] = c;
+		rest = rest[slash + 1..];
+		if (rest.len == 0)
+		{
+			if (out.len > 0)
+			{
+				out[len] = '\\';
+			}
+			len++;
+			break;
+		}
+		char c = rest[0];
+		sz consumed = 1;
+		switch (c)
+		{
+			case 'b':
+				c = '\b';
+			case 'f':
+				c = '\f';
+			case 'n':
+				c = '\n';
+			case 'r':
+				c = '\r';
+			case 't':
+				c = '\t';
+			default:
+				if (c.is_odigit())
+				{
+					sz digits = 0;
+					foreach (digit : rest)
+					{
+						if (digits == 3 || !digit.is_odigit())
+						{
+							break;
+						}
+						digits++;
+					}
+					int value = rest[:digits].to_int(8) ?? 0;
+					c = (char)(value % 256);
+					consumed = digits;
+				}
+		}
+		if (out.len > 0)
+		{
+			out[len] = c;
+		}
 		len++;
+		rest = rest[consumed..];
+	}
+	if (rest.len > 0)
+	{
+		if (out.len > 0)
+		{
+			out[len : rest.len] = rest[..];
+		}
+		len += rest.len;
 	}
 	return len;
 }
@@ -436,8 +640,11 @@ fn Ar[]? parse_array_lenient_in(Allocator allocator, String raw) <Ar>
 // The strict policy refuses it, the lenient one reads it as the empty value.
 fn Ar[]? parse_array_policy_in(Allocator allocator, String raw, bool lenient) <Ar>
 {
-	if (raw.len < 2 || raw[0] != '{' || raw[raw.len - 1] != '}') return PARSE_ERROR~;
-	String body = raw[1 : raw.len - 2];
+	if (!raw.starts_with("{") || !raw.ends_with("}"))
+	{
+		return PARSE_ERROR~;
+	}
+	String body = raw.strip_prefix("{").strip_suffix("}");
 	Ar[] empty = {};
 	if (body.len == 0) return empty;
 
@@ -460,166 +667,142 @@ fn Ar[]? parse_array_policy_in(Allocator allocator, String raw, bool lenient) <A
 	// on, with what was read released.
 	Ar[] out = alloc::new_array(allocator, Ar, count);
 	i = 0;
-	for (sz k = 0; k < count; k++)
+	foreach (k, &slot : out)
 	{
-		sz? end = read_array_element(allocator, body, i, &out[k], lenient);
+		sz? end = read_array_element(allocator, body, i, slot, lenient);
 		if (catch err = end)
 		{
 			release_array(allocator, out, k);
 			return err~;
 		}
-		// The comma to the next element, which the first pass checked.
 		i = skip_blanks(body, end) + 1;
 	}
 	return out;
 }
 
-// Checks the element that starts at `at`, without keeping anything of it.
-//
-// The element is only tried as a value of a type whose conversion keeps
-// nothing. A string is the text of the element, as it is; a `ZString` is a
-// copy of it, which any text is; and a custom type reads its text with its
-// `decode`, which may keep something of its own. For these, the value is
-// read by the second pass alone, which releases what it read if one fails.
-//
-// A bare NULL element is refused, unless `lenient` says it reads as the
-// empty value of the element type.
-//
-// @return "The position right after the element"
-// @return? PARSE_ERROR : "The element is not an `Ar`, or is NULL and the policy is strict"
-fn sz? check_array_element(Allocator allocator, String s, sz at, bool lenient) <Ar>
+fn sz? check_array_element(Allocator allocator @unused, String s, sz at, bool lenient) <Ar>
 {
-	(void)allocator;
-	sz start;
-	bool quoted;
-	sz end = find_array_element(s, at, &start, &quoted)!;
-	if (quoted) return end;
+	ArrayElement elem = find_array_element(s, at)!;
+	if (elem.quoted)
+	{
+		return elem.end;
+	}
 
-	String element = s[start : end - start];
+	String element = s[elem.start : elem.end - elem.start];
 	if (element == "NULL")
 	{
-		if (!lenient) return PARSE_ERROR~;
-		return end;
+		if (!lenient)
+		{
+			return PARSE_ERROR~;
+		}
+		return elem.end;
 	}
 	$if Ar != String &&& Ar != ZString &&& !has_decode(Ar):
-		Ar value = {};
-		convert_element(allocator, &value, element)!;
+		(void)convert_element{Ar}(allocator, element)!;
 	$endif
-	return end;
+	return elem.end;
 }
 
-// Reads the element that starts at `at` into `*out`: the text of an element
-// between quotes, without its escapes, or the value of the text of one without.
-// What it keeps is taken from `allocator`. A bare NULL element reads as the
-// empty value of the element type when `lenient` says so, and is refused
-// otherwise.
-//
-// @return "The position right after the element"
-// @return? PARSE_ERROR : "The element is not an `Ar`, or is NULL and the policy is strict"
 fn sz? read_array_element(Allocator allocator, String s, sz at, Ar* out, bool lenient) <Ar>
 {
-	sz start;
-	bool quoted;
-	sz end = find_array_element(s, at, &start, &quoted)!;
-	String element = s[start : end - start];
-	if (!quoted)
+	ArrayElement elem = find_array_element(s, at)!;
+	String element = s[elem.start : elem.end - elem.start];
+	if (!elem.quoted)
 	{
-		// The bare word NULL, read as the empty value of the element type:
-		// an empty string that owns nothing, a zero, a false.
 		if (element == "NULL")
 		{
-			if (!lenient) return PARSE_ERROR~;
+			if (!lenient)
+			{
+				return PARSE_ERROR~;
+			}
 			*out = (Ar){};
-			return end;
+			return elem.end;
 		}
 		$if Ar == String:
 			*out = element.copy(allocator);
 		$else
-			convert_element(allocator, out, element)!;
+			*out = convert_element{Ar}(allocator, element)!;
 		$endif
-		return end;
+		return elem.end;
 	}
 
-	// The copy of the text of the element belongs to a string. For any other
-	// type it is only read, and released.
 	String text = unquote_element(allocator, element);
 	$if Ar == String:
 		*out = text;
 	$else
 		defer alloc::free(allocator, text.ptr);
-		convert_element(allocator, out, text)!;
+		*out = convert_element{Ar}(allocator, text)!;
 	$endif
-	return end;
+	return elem.end;
 }
 
-// Releases the first `count` elements of an array whose reading failed, and
-// the array itself, to `allocator`, which they were taken from.
-fn void release_array(Allocator allocator, Ar[] out, sz count) <Ar>
+fn void release_array(Allocator allocator, Ar[] out, sz count @unused) <Ar>
 {
-	(void)count;
 	$if Ar == String:
-		for (sz k = 0; k < count; k++)
+		foreach (item : out[:count])
 		{
-			alloc::free(allocator, out[k].ptr);
+			alloc::free(allocator, item.ptr);
 		}
 	$endif
 	$if Ar == ZString:
-		for (sz k = 0; k < count; k++)
+		foreach (item : out[:count])
 		{
-			alloc::free(allocator, out[k]);
+			alloc::free(allocator, item);
 		}
 	$endif
 	alloc::free(allocator, out.ptr);
 }
 
-// Converts one element of an array from its text. The type `Ar` is any of the
-// types a column is read into; a custom type reads its text with its `decode`
-// method. The zero-ended copy a `decode` reads is taken from `allocator`, and
-// released at once.
-fn void? convert_element(Allocator allocator, Ar* out, String element) <Ar>
+fn Ar? convert_element(Allocator allocator @unused, String element) <Ar>
 {
-	(void)allocator;
 	$if Ar == String:
-		// Not used: the elements of an array of strings are copied by
-		// `read_array_element`. The branch keeps the group of `Ar` valid.
-		*out = element;
+		return element;
 	$else
 		$if Ar == ZString:
-			*out = element.zstr_copy(allocator);
+			return element.zstr_copy(allocator);
 		$else
 			$if Ar == bool:
-				*out = (element == "t" || element == "true" || element == "1");
+				return element == "t" || element == "true" || element == "1";
 			$else
 				$if Ar == double:
 					double? parsed = element.to_double();
-					if (catch parsed) return PARSE_ERROR~;
-					*out = parsed;
+					if (catch parsed)
+					{
+						return PARSE_ERROR~;
+					}
+					return parsed;
 				$else
 					$if Ar == float:
 						float? parsed = element.to_float();
-						if (catch parsed) return PARSE_ERROR~;
-						*out = parsed;
+						if (catch parsed)
+						{
+							return PARSE_ERROR~;
+						}
+						return parsed;
 					$else
 						$if Ar == DateTime:
-							bool has_tz = false;
-							int tz = 0;
-							*out = parse_timestamp(element, &has_tz, &tz)!;
+							return parse_timestamp(element)!.wall;
 						$else
 							$if Ar == TzDateTime:
-								bool has_tz = false;
-								int tz = 0;
-								*out = (parse_timestamp(element, &has_tz, &tz)!).with_gmt_offset(tz);
+								ParsedTimestamp parsed = parse_timestamp(element)!;
+								return parsed.wall.with_gmt_offset(parsed.tz_seconds.get() ?? 0);
 							$else
 								$if Ar::kind == TypeKind.STRUCT || Ar::kind == TypeKind.UNION
 										|| Ar::kind == TypeKind.TYPEDEF || Ar::kind == TypeKind.ENUM:
-									ZString copy = element.zstr_copy(allocator);
-									defer alloc::free(allocator, copy);
-									out.decode(copy)!;
+									Ar value = {};
+									value.decode(element)!;
+									return value;
 								$else
-									if (!is_decimal_integer(element)) return PARSE_ERROR~;
+									if (!is_decimal_integer(element))
+									{
+										return PARSE_ERROR~;
+									}
 									Ar? parsed = string::to_integer{Ar}(element);
-									if (catch parsed) return PARSE_ERROR~;
-									*out = parsed;
+									if (catch parsed)
+									{
+										return PARSE_ERROR~;
+									}
+									return parsed;
 								$endif
 							$endif
 						$endif

@@ -592,9 +592,9 @@ fn void test_exec_insert_then_query_reads_it_back() @test
 		}
 		Result res = found;
 		assert(res.num_columns() == 2, "The SELECT should have two columns, it has %d", res.num_columns());
-		assert(res.column_name(0) == "id", "The first column should be id, it is '%s'", res.column_name(0));
-		assert(res.column_name(1) == "note", "The second column should be note, it is '%s'", res.column_name(1));
-		assert(res.column_index("note") == 1, "note should be the second column");
+		assert((res.column_name(0) ?? "") == "id", "The first column should be id, it is '%s'", res.column_name(0) ?? "");
+		assert((res.column_name(1) ?? "") == "note", "The second column should be note, it is '%s'", res.column_name(1) ?? "");
+		assert(res.column_index("note")!! == 1, "note should be the second column");
 
 		int id;
 		String note;

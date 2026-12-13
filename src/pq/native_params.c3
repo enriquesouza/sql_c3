@@ -23,16 +23,7 @@ import std::time;
 import pq;
 import sql;
 
-// The format of a parameter on the wire: 0 text, 1 binary.
-const CInt PARAM_FORMAT_TEXT = 0;
-
-const CInt PARAM_FORMAT_BINARY = 1;
-
-// The microseconds of a second.
-const long MICROSECONDS_PER_SECOND = (long)time::SEC;
-
-// 2000-01-01, the epoch of PostgreSQL, in microseconds before the Unix epoch.
-const long POSTGRES_EPOCH_OFFSET_MICROSECONDS = 946684800 * MICROSECONDS_PER_SECOND;
+const Duration POSTGRES_EPOCH_OFFSET = (Duration)946684800 * time::SEC;
 
 // Whether `t` is a timestamp, a real number, an array or a list of the
 // element types the binary format carries.
@@ -99,14 +90,31 @@ fn Oid array_oid_of(typeid element)
 	return Oid.TEXTARRAYOID;
 }
 
-// The bytes of one element of the array of the element `element`: 0 for a
-// text, whose length travels with each element.
-fn sz element_size_of(typeid element)
+excuse VARIABLE_ELEMENT_SIZE;
+
+fn sz? element_size_of(typeid element)
 {
-	if (element == long::typeid || element == double::typeid) return 8;
-	if (element == int::typeid) return 4;
-	if (element == bool::typeid) return 1;
-	return 0;
+	if (element == long::typeid)
+	{
+		return long::size;
+	}
+	if (element == double::typeid)
+	{
+		return double::size;
+	}
+	if (element == int::typeid)
+	{
+		return int::size;
+	}
+	if (element == bool::typeid)
+	{
+		return bool::size;
+	}
+	if (element == String::typeid)
+	{
+		return VARIABLE_ELEMENT_SIZE~;
+	}
+	return sql::UNSUPPORTED_BIND_TYPE~;
 }
 
 // Appends an unsigned 32-bit number, network byte order, the unit of every
@@ -134,46 +142,40 @@ fn void append_double(List{char}* bytes, double number)
 	bytes.push_all(&buffer);
 }
 
-// Appends the bytes of the value at `slot`.
-fn void append_bytes(List{char}* bytes, char* slot, sz count)
-{
-	if (count <= 0)
-	{
-		return;
-	}
-	bytes.push_all(slot[:count]);
-}
-
-// Appends one element of the array of the element type `element`, read at
-// `slot`: a text as its length and bytes, a bool as one byte, a whole number
-// or a real number as its length and its bytes in the network byte order.
 fn void append_element(List{char}* bytes, typeid element, char* slot)
 {
 	if (element == String::typeid)
 	{
 		String text = *(String*)slot;
 		append_unit(bytes, (uint)text.len);
-		append_bytes(bytes, text.ptr, text.len);
+		bytes.push_all(text);
 	}
 	else if (element == long::typeid)
 	{
-		append_unit(bytes, (uint)8);
+		append_unit(bytes, (uint)long::size);
 		append_int64(bytes, *(long*)slot);
 	}
 	else if (element == int::typeid)
 	{
-		append_unit(bytes, (uint)4);
+		append_unit(bytes, (uint)int::size);
 		append_unit(bytes, (uint)*(int*)slot);
 	}
 	else if (element == double::typeid)
 	{
-		append_unit(bytes, (uint)8);
+		append_unit(bytes, (uint)double::size);
 		append_double(bytes, *(double*)slot);
 	}
 	else
 	{
-		append_unit(bytes, (uint)1);
-		bytes.push(*(char*)slot != 0 ? 1 : 0);
+		append_unit(bytes, (uint)bool::size);
+		if (*(bool*)slot)
+		{
+			bytes.push(1);
+		}
+		else
+		{
+			bytes.push(0);
+		}
 	}
 }
 
@@ -207,32 +209,28 @@ struct ListLayout
 // is only known at runtime.
 alias SliceLayout = SliceRaw;
 
-// One parameter as libpq receives it: its type, its format and its bytes.
 struct NativeParam
 {
 	Oid oid;
-
-	CInt format;
-
-	// The bytes of the parameter in its format, in the list that owns them. A
-	// text parameter ends with a zero byte, which the count in `length` does
-	// not include.
+	pq::ColumnFormatCode format;
 	List{char} bytes;
-
-	CInt length;
 }
 
-// Appends the binary format of one timestamp: the microseconds since the
-// epoch of PostgreSQL, as a signed 64-bit number. The time of a TzDateTime is
-// an absolute instant already, so its offset never reaches the wire.
+fn CInt NativeParam.wire_length(&self)
+{
+	if (self.format == pq::ColumnFormatCode.TEXT)
+	{
+		return 0;
+	}
+	return (CInt)self.bytes.len();
+}
+
 fn void append_timestamp(List{char}* bytes, Time instant)
 {
-	append_int64(bytes, (long)instant - POSTGRES_EPOCH_OFFSET_MICROSECONDS);
+	append_int64(bytes, (long)instant - (long)POSTGRES_EPOCH_OFFSET);
 }
 
-// Fills `param` from the value of type `t` at `value`, which is bound in the
-// binary format.
-fn void encode_native(NativeParam* param, Allocator allocator, typeid t, void* value)
+fn NativeParam encode_native(Allocator allocator, typeid t, void* value)
 {
 	List{char} bytes = {};
 	bytes.init(allocator);
@@ -273,23 +271,24 @@ fn void encode_native(NativeParam* param, Allocator allocator, typeid t, void* v
 		}
 		append_array(&bytes, element_oid_of(element), element, count, first_slot);
 	}
-	param.oid = native_oid_of(t);
-	param.format = PARAM_FORMAT_BINARY;
-	param.bytes = bytes;
-	param.length = (CInt)bytes.len();
+	return {
+		.oid = native_oid_of(t),
+		.format = pq::ColumnFormatCode.BINARY,
+		.bytes = bytes,
+	};
 }
 
-// Fills `param` with the text of one parameter: a zero-ended copy of `text`.
-fn void encode_text(NativeParam* param, Allocator allocator, String text)
+fn NativeParam encode_text(Allocator allocator, String text)
 {
 	List{char} bytes = {};
 	bytes.init(allocator);
 	bytes.push_all(text);
 	bytes.push(0);
-	param.oid = (Oid)0;
-	param.format = PARAM_FORMAT_TEXT;
-	param.bytes = bytes;
-	param.length = (CInt)(bytes.len() - 1);
+	return {
+		.oid = (Oid)0,
+		.format = pq::ColumnFormatCode.TEXT,
+		.bytes = bytes,
+	};
 }
 
 // Whether any of the arguments of a command is of a native type. Reads the
@@ -339,16 +338,16 @@ fn PGresult? PostgresConnection.bind_native_and_exec(&self, String command, args
 		if (sql::param_is_null(value))
 		{
 			types[index] = (Oid)0;
-			formats[index] = PARAM_FORMAT_TEXT;
+			formats[index] = pq::ColumnFormatCode.TEXT.ordinal;
 			lengths[index] = 0;
 			values[index] = null;
 		}
 		else if (is_native_type(value.type))
 		{
-			encode_native(&params[index], mem, value.type, value.ptr);
+			params[index] = encode_native(mem, value.type, value.ptr);
 			types[index] = params[index].oid;
-			formats[index] = PARAM_FORMAT_BINARY;
-			lengths[index] = params[index].length;
+			formats[index] = pq::ColumnFormatCode.BINARY.ordinal;
+			lengths[index] = params[index].wire_length();
 			values[index] = (ZString)params[index].bytes.array_view().ptr;
 		}
 		else
@@ -356,12 +355,18 @@ fn PGresult? PostgresConnection.bind_native_and_exec(&self, String command, args
 			DString text = {};
 			text.init(mem);
 			defer text.free();
-			if (catch text.appendf("%s", value)) return sql::PARAM_BINDING_FAILED~;
-			if (text.str_view().contains_char('\0')) return sql::PARAM_BINDING_FAILED~;
-			encode_text(&params[index], mem, text.str_view());
+			if (catch text.appendf("%s", value))
+			{
+				return sql::PARAM_BINDING_FAILED~;
+			}
+			if (text.str_view().contains_char('\0'))
+			{
+				return sql::PARAM_BINDING_FAILED~;
+			}
+			params[index] = encode_text(mem, text.str_view());
 			types[index] = (Oid)0;
-			formats[index] = PARAM_FORMAT_TEXT;
-			lengths[index] = params[index].length;
+			formats[index] = pq::ColumnFormatCode.TEXT.ordinal;
+			lengths[index] = params[index].wire_length();
 			values[index] = (ZString)params[index].bytes.array_view().ptr;
 		}
 	}

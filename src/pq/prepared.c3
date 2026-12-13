@@ -10,6 +10,7 @@
 // data race.
 module sql_pq @feat(!NO_PQ);
 
+import std::collections::fixedlist;
 import pq;
 import sql;
 
@@ -52,18 +53,8 @@ struct RegisteredStatement
 	CUInt[] param_types;
 }
 
-// The registry, in the order the statements were registered.
-//
-// It has static storage, so that registering needs no allocator. That makes it
-// safe at any time, before any connection exists and before main. Nothing of
-// it is ever freed.
-RegisteredStatement[MAX_PREPARED_STATEMENTS] registered;
-usz registered_count;
-
-// The declared parameter types of every registered statement, each one a
-// slice of this pool.
-CUInt[MAX_PREPARED_PARAM_TYPES] param_type_pool;
-usz param_type_pool_used;
+FixedList{RegisteredStatement, MAX_PREPARED_STATEMENTS} registered;
+FixedList{CUInt, MAX_PREPARED_PARAM_TYPES} param_type_pool;
 
 <*
 	Registers `command`, to be run as a prepared statement on every connection.
@@ -138,39 +129,51 @@ fn void? register_prepared(String name, String command, int[] parameter_type_oid
 
 	int[] declared = parameter_type_oids;
 
-	// The same statement again changes nothing. Anything else under a name or
-	// a command that is taken would be one statement too many.
-	foreach (&statement : registered[:registered_count])
+	foreach (&statement : registered)
 	{
 		bool same_command = statement.command.ptr == command.ptr;
 		if (same_command)
 		{
-			if (statement.name.str_view() == name && same_types(statement.param_types, declared)) return;
+			if (statement.name.str_view() == name && same_types(statement.param_types, declared))
+			{
+				return;
+			}
 			return PREPARED_ALREADY_REGISTERED~;
 		}
-		if (statement.name.str_view() == name) return PREPARED_ALREADY_REGISTERED~;
+		if (statement.name.str_view() == name)
+		{
+			return PREPARED_ALREADY_REGISTERED~;
+		}
 	}
 
-	if (registered_count == MAX_PREPARED_STATEMENTS) return PREPARED_REGISTRY_FULL~;
-	if (declared.len > MAX_PREPARED_PARAM_TYPES - param_type_pool_used) return PREPARED_REGISTRY_FULL~;
-
-	// The types are copied: the array they come in may be a temporary.
-	CUInt[] types = param_type_pool[param_type_pool_used : declared.len];
-	foreach (idx, oid : declared)
+	if (registered.is_full())
 	{
-		types[idx] = (CUInt)oid;
+		return PREPARED_REGISTRY_FULL~;
 	}
-	param_type_pool_used += declared.len;
+	if (declared.len > MAX_PREPARED_PARAM_TYPES - (usz)param_type_pool.len())
+	{
+		return PREPARED_REGISTRY_FULL~;
+	}
+
+	CUInt[] types = {};
+	if (declared.len > 0)
+	{
+		sz start = param_type_pool.len();
+		foreach (oid : declared)
+		{
+			param_type_pool.push((CUInt)oid);
+		}
+		types = param_type_pool.entries[start : declared.len];
+	}
 
 	ZString name_copy = name.zstr_copy(mem);
 	RegisteredStatement statement = {
-		.index = registered_count,
+		.index = (usz)registered.len(),
 		.name = name_copy,
 		.command = command,
 		.param_types = types,
 	};
-	registered[registered_count] = statement;
-	registered_count++;
+	registered.push(statement);
 }
 
 // Whether both slices hold the same Oids.
@@ -188,13 +191,16 @@ fn bool same_types(CUInt[] stored, int[] declared)
 	The registered statement whose text is at `text`, or null when there is
 	none: the command at that address is not registered.
 *>
-fn RegisteredStatement* find_registered(char* text)
+fn RegisteredStatement*? find_registered(String command)
 {
-	foreach (&statement : registered[:registered_count])
+	foreach (&statement : registered)
 	{
-		if (statement.command.ptr == text) return statement;
+		if (statement.command.ptr == command.ptr)
+		{
+			return statement;
+		}
 	}
-	return null;
+	return NOT_FOUND~;
 }
 
 // ---------------------------------------------------------------------------
@@ -213,13 +219,24 @@ enum PreparedMark : char
 	REFUSED,
 }
 
-// The SQLSTATE of the error of `res`, empty when it has none.
-fn String result_sqlstate(PGresult res)
+fn String? result_sqlstate(PGresult res)
 {
-	if (res == null) return "";
+	if (res == null)
+	{
+		return NOT_FOUND~;
+	}
 	ZString sqlstate = pq::result_error_field(res, pq::DiagFieldCode.SQLSTATE);
-	if (sqlstate == null) return "";
+	if (sqlstate == null)
+	{
+		return NOT_FOUND~;
+	}
 	return sqlstate.str_view();
+}
+
+enum PostgresSqlState : char (String code) @local
+{
+	IN_FAILED_SQL_TRANSACTION { "25P02" },
+	INVALID_SQL_STATEMENT_NAME { "26000" },
 }
 
 <*
@@ -250,9 +267,26 @@ fn bool PostgresConnection.ensure_prepared(&self, PreparedMark* mark,
 		return true;
 	}
 
-	if (res != null && self.connected() && result_sqlstate(res) != "25P02")
+	if (res != null && self.connected())
 	{
-		*mark = PreparedMark.REFUSED;
+		bool in_failed_tx = false;
+		if (try sqlstate = result_sqlstate(res))
+		{
+			if (try state = PostgresSqlState::lookup_field(code, sqlstate))
+			{
+				switch (state)
+				{
+					case IN_FAILED_SQL_TRANSACTION:
+						in_failed_tx = true;
+					case INVALID_SQL_STATEMENT_NAME:
+						break;
+				}
+			}
+		}
+		if (!in_failed_tx)
+		{
+			*mark = PreparedMark.REFUSED;
+		}
 	}
 	return false;
 }
@@ -275,21 +309,27 @@ fn PGresult? PostgresConnection.run_prepared(&self, RegisteredStatement* stateme
 	}
 
 	PGresult res = pq::exec_prepared(self.conn, statement.name, (CInt)param_values.len,
-	                                 param_values.ptr, null, null, 0); // 0 = TEXT
+		param_values.ptr, null, null, pq::ColumnFormatCode.TEXT.ordinal);
 
-	// The session lost the statement: `DEALLOCATE` or `DISCARD ALL` removed
-	// it, or the server evicted it for lack of room. The server answers 26000
-	// and ran nothing. The statement is prepared again, and run once more.
-	if (result_sqlstate(res) == "26000")
+	if (try sqlstate = result_sqlstate(res))
 	{
-		pq::clear(res);
-		*mark = PreparedMark.NOT_PREPARED;
-		if (!self.ensure_prepared(mark, statement, command))
+		if (try state = PostgresSqlState::lookup_field(code, sqlstate))
 		{
-			return self.run_params(command, param_values);
+			switch (state)
+			{
+				case INVALID_SQL_STATEMENT_NAME:
+					pq::clear(res);
+					*mark = PreparedMark.NOT_PREPARED;
+					if (!self.ensure_prepared(mark, statement, command))
+					{
+						return self.run_params(command, param_values);
+					}
+					res = pq::exec_prepared(self.conn, statement.name, (CInt)param_values.len,
+						param_values.ptr, null, null, pq::ColumnFormatCode.TEXT.ordinal);
+				case IN_FAILED_SQL_TRANSACTION:
+					break;
+			}
 		}
-		res = pq::exec_prepared(self.conn, statement.name, (CInt)param_values.len,
-		                         param_values.ptr, null, null, 0); // 0 = TEXT
 	}
 
 	return self.checked_result(res);

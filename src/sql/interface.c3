@@ -1,5 +1,7 @@
 module sql;
 
+import std::collections::maybe;
+
 <*
 	The Driver interface defines the methods that a SQL driver must implement
 	for managing connections. These are managed by the `sql` module and should
@@ -77,12 +79,12 @@ interface Result
 	fn sz          num_columns();
 
 	// Name of a column, by its zero-based position.
-	fn String       column_name(sz fieldnum);
+	fn String?      column_name(sz fieldnum);
 
-	// Zero-based position of the first column with this name, or -1 if the
-	// result has no such column. Used by `@scan_struct` to match struct
-	// fields to columns by name.
-	fn int          column_index(String name);
+	// Zero-based position of the first column with this name, or NOT_FOUND~
+	// if the result has no such column. Used by `@scan_struct` to match
+	// struct fields to columns by name.
+	fn sz?          column_index(String name);
 
 	// Moves to the next row, the first one included, and answers whether
 	// there is a row to read. It answers false when there are no more rows,
@@ -94,23 +96,22 @@ interface Result
 
 	// The text of a column of the current row, as a view into the memory of
 	// the result: it is not a copy. The view is valid until the next `next`,
-	// and until `close`: copy it to keep it. It is empty when the column is
-	// NULL, when the result has no such column, and when there is no current
-	// row, as `scan_field` refuses those. `scan_row_in` reads through it, so
-	// that a value is copied once, into the allocator it is given.
-	fn String       column_text(sz fieldnum);
+	// and until `close`: copy it to keep it. Empty `Maybe` when the column is
+	// NULL; `ILLEGAL_COLUMN_ACCESS~` when the result has no such column or
+	// there is no current row.
+	fn Maybe{String}? column_text(sz fieldnum);
 
-	// Whether the column of the current row is NULL. False when the result
-	// has no such column, and when there is no current row.
-	fn bool         column_is_null(sz fieldnum);
+	// Whether the column of the current row is NULL. `ILLEGAL_COLUMN_ACCESS~`
+	// when the result has no such column or there is no current row.
+	fn bool?          column_is_null(sz fieldnum);
 
 	// The size of the answer, when the driver knows it before any row is
 	// read: `rows` is how many rows the answer holds, `bytes` the sum of
-	// the text of every column of every row. Both zero when the driver
-	// cannot tell — a result that is not whole in the client yet cannot be
-	// sized. `collect_rows` makes one block of it; with zeros its arena
-	// grows a page at a time.
-	fn AnswerSize   answer_size();
+	// the text of every column of every row. `NOT_IMPLEMENTED~` when the
+	// driver cannot tell — a result that is not whole in the client yet
+	// cannot be sized. `collect_rows` makes one block of it; otherwise its
+	// arena grows a page at a time.
+	fn AnswerSize?  answer_size();
 
 	// Closes the result and releases what it holds. Close it before its
 	// connection when you can; a result that outlives its connection is
@@ -147,7 +148,7 @@ struct AnswerSize
 *>
 interface Scannable
 {
-	fn void?        decode(ZString raw_value);
+	fn void?        decode(String raw_value);
 }
 
 <*

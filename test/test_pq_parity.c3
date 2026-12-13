@@ -63,21 +63,21 @@ fn void test_column_index_by_the_pqfnumber_rules() @test
 		Result res = conn.query(`SELECT 1 AS "Alpha", 2 AS beta, 3 AS "Beta"`)!!;
 		defer res.close();
 
-		assert(res.column_index("alpha") == 0, "An unquoted name matches ignoring the case, and was %d", res.column_index("alpha"));
-		assert(res.column_index("ALPHA") == 0, "An unquoted name matches ignoring the case");
-		assert(res.column_index("Alpha") == 0, "An unquoted name matches ignoring the case");
+		assert(res.column_index("alpha")!! == 0, "An unquoted name matches ignoring the case, and was %d", res.column_index("alpha")!!);
+		assert(res.column_index("ALPHA")!! == 0, "An unquoted name matches ignoring the case");
+		assert(res.column_index("Alpha")!! == 0, "An unquoted name matches ignoring the case");
 
-		assert(res.column_index("beta") == 1, "The leftmost of the case-insensitive matches wins, and was %d", res.column_index("beta"));
-		assert(res.column_index("BETA") == 1, "The leftmost of the case-insensitive matches wins");
+		assert(res.column_index("beta")!! == 1, "The leftmost of the case-insensitive matches wins, and was %d", res.column_index("beta")!!);
+		assert(res.column_index("BETA")!! == 1, "The leftmost of the case-insensitive matches wins");
 
-		assert(res.column_index("\"Alpha\"") == 0, "A quoted name is compared exactly, and was %d", res.column_index("\"Alpha\""));
-		assert(res.column_index("\"ALPHA\"") == -1, "A quoted name is compared exactly: ALPHA is not Alpha");
-		assert(res.column_index("\"beta\"") == 1, "A quoted name takes the one it names, not the leftmost case-folded match, and was %d", res.column_index("\"beta\""));
-		assert(res.column_index("\"Beta\"") == 2, "A quoted name takes the one it names, and was %d", res.column_index("\"Beta\""));
+		assert(res.column_index("\"Alpha\"")!! == 0, "A quoted name is compared exactly, and was %d", res.column_index("\"Alpha\"")!!);
+		assert(!@ok(res.column_index("\"ALPHA\"")), "A quoted name is compared exactly: ALPHA is not Alpha");
+		assert(res.column_index("\"beta\"")!! == 1, "A quoted name takes the one it names, not the leftmost case-folded match, and was %d", res.column_index("\"beta\"")!!);
+		assert(res.column_index("\"Beta\"")!! == 2, "A quoted name takes the one it names, and was %d", res.column_index("\"Beta\"")!!);
 
-		assert(res.column_index("missing") == -1, "A name of no column is -1");
-		assert(res.column_index("") == -1, "An empty name is -1");
-		assert(res.column_index("\"\"") == -1, "A name that is only its quotes is -1");
+		assert(!@ok(res.column_index("missing")), "A name of no column is NOT_FOUND");
+		assert(!@ok(res.column_index("")), "An empty name is NOT_FOUND");
+		assert(!@ok(res.column_index("\"\"")), "A name that is only its quotes is NOT_FOUND");
 	};
 }
 
@@ -201,8 +201,8 @@ fn void test_zero_rows_answer_honestly() @test
 		Result res = conn.query(`SELECT x FROM sql_c3_zero`)!!;
 		assert(!res.next(), "An empty answer says so at once");
 		assert(res.num_columns() == 1, "The column is there, whatever the rows say");
-		assert(res.column_name(0) == "x", "The column is named as the query named it");
-		assert(res.answer_size().rows == 0, "The answer size says zero rows, and said %d", res.answer_size().rows);
+		assert((res.column_name(0) ?? "") == "x", "The column is named as the query named it");
+		assert((res.answer_size()!!).rows == 0, "The answer size says zero rows, and said %d", (res.answer_size()!!).rows);
 
 		// A read on an empty result refuses: it does not read, and does not
 		// answer a value made up for the missing row.
@@ -287,7 +287,7 @@ fn void test_exec_reports_the_command_tag() @test
 		// The read path counts the rows of the RETURNING answer.
 		Result res = conn.query(`INSERT INTO sql_c3_tag VALUES (5) RETURNING x`)!!;
 		defer res.close();
-		assert(res.next() && res.answer_size().rows == 1, "The RETURNING answer should hold one row");
+		assert(res.next() && (res.answer_size()!!).rows == 1, "The RETURNING answer should hold one row");
 		Num value;
 		res.scan(value.x)!!;
 		assert(value.x == 5, "The returned x should be 5, and was %d", value.x);

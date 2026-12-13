@@ -8,6 +8,7 @@
 // asks the server instead whether every connection was closed in the end.
 module poolthreadtest @feat(!NO_PQ);
 
+import std::collections::maybe;
 import std::core::string;
 import std::thread;
 import std::time;
@@ -465,14 +466,22 @@ fn sz FakeResult.num_columns(&self) @dynamic
 	return 1;
 }
 
-fn String FakeResult.column_name(&self, sz fieldnum) @dynamic
+fn String? FakeResult.column_name(&self, sz fieldnum) @dynamic
 {
+	if (fieldnum != 0)
+	{
+		return sql::ILLEGAL_COLUMN_ACCESS~;
+	}
 	return "?column?";
 }
 
-fn int FakeResult.column_index(&self, String name) @dynamic
+fn sz? FakeResult.column_index(&self, String name) @dynamic
 {
-	return name == "?column?" ? 0 : -1;
+	if (name == "?column?")
+	{
+		return 0;
+	}
+	return NOT_FOUND~;
 }
 
 fn bool FakeResult.next(&self) @dynamic
@@ -499,21 +508,27 @@ fn void? FakeResult.scan_field(&self, sz fieldnum, any dest) @dynamic
 
 // The text of the one column, as `scan_field` reads it, where there is a row
 // and a column to read: nothing elsewhere.
-fn String FakeResult.column_text(&self, sz fieldnum) @dynamic
+fn Maybe{String}? FakeResult.column_text(&self, sz fieldnum) @dynamic
 {
-	if (fieldnum != 0 || !self.done) return "";
-	return "1";
+	if (fieldnum != 0 || !self.done)
+	{
+		return sql::ILLEGAL_COLUMN_ACCESS~;
+	}
+	return maybe::value{String}("1");
 }
 
-fn bool FakeResult.column_is_null(&self, sz fieldnum) @dynamic
+fn bool? FakeResult.column_is_null(&self, sz fieldnum) @dynamic
 {
+	if (fieldnum != 0 || !self.done)
+	{
+		return sql::ILLEGAL_COLUMN_ACCESS~;
+	}
 	return false;
 }
 
-fn sql::AnswerSize FakeResult.answer_size(&self) @dynamic
+fn sql::AnswerSize? FakeResult.answer_size(&self) @dynamic
 {
-	sql::AnswerSize none = { .rows = 0, .bytes = 0 };
-	return none;
+	return sql::NOT_IMPLEMENTED~;
 }
 
 fn void FakeResult.close(&self) @dynamic

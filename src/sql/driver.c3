@@ -4,7 +4,7 @@ import std::collections::map;
 
 alias DriverRegistry = HashMap{String, Driver};
 
-DriverRegistry* registry @private;
+DriverRegistry registry @private = map::ONHEAP{String, Driver};
 
 <*
 	Called from the driver implementation to be registered under `driver_id`.
@@ -13,24 +13,21 @@ DriverRegistry* registry @private;
 *>
 fn void register_driver(String driver_id, Driver driver)
 {
-	if (registry == null)
-	{
-		registry = mem::new(DriverRegistry);
-		registry.init(mem);
-	}
 	registry.set(driver_id, driver);
 }
 
 fn void deallocate_drivers() @finalizer @private
 {
-	if (registry == null) return;
+	if (!registry.is_initialized())
+	{
+		return;
+	}
 	foreach (registry_entry : registry.iter())
 	{
 		registry_entry.value.free();
 	}
 	registry.free();
-	mem::free(registry);
-	registry = null;
+	registry = map::ONHEAP{String, Driver};
 }
 
 <*
@@ -43,7 +40,6 @@ fn void deallocate_drivers() @finalizer @private
 *>
 fn Connection? open(String driver_id, String connection_string)
 {
-	if (registry == null) return UNKNOWN_DRIVER~;
 	Driver? driver = registry.get(driver_id);
 	if (catch err = driver)
 	{

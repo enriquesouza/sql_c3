@@ -6,3 +6,4 @@ pg.h
 *.sqlite
 obj/
 .idea
+proofs/.lake/

@@ -196,9 +196,9 @@ macro bool is_read($field) @const
 
 	    mem::@pool_init(mem, 4 * mem::MB)
 	    {
-	        Listing listing;
-	        while (res.next()) sql::scan_row_in(tmem, res, &listing)!;
-	        // The last listing is still whole here.
+	        Item item;
+	        while (res.next()) sql::scan_row_in(tmem, res, &item)!;
+	        // The last item is still whole here.
 	    };
 	    // Here everything read above is gone.
 
@@ -285,12 +285,14 @@ macro void? @walk_fields($Type, $find, sql::Result res, #allocator, #row, #colum
 					$if $field.has_tag("sql_name"):
 						column = $field.get_tag("sql_name");
 					$endif
-					#columns[*#next] = res.column_index(column);
-				$else
-					int column_index = #columns[*#next];
-					if (column_index >= 0)
+					if (try idx = res.column_index(column))
 					{
-						read_jsonb_in{$FieldType}(#allocator, res, (sz)column_index, &#row.$field)!;
+						#columns[*#next].set(idx);
+					}
+				$else
+					if (try column_index = #columns[*#next].get())
+					{
+						read_jsonb_in{$FieldType}(#allocator, res, column_index, &#row.$field)!;
 					}
 				$endif
 				*#next = *#next + 1;
@@ -305,12 +307,14 @@ macro void? @walk_fields($Type, $find, sql::Result res, #allocator, #row, #colum
 							$if $field.has_tag("sql_name"):
 								column = $field.get_tag("sql_name");
 							$endif
-							#columns[*#next] = res.column_index(column);
-						$else
-							int column_index = #columns[*#next];
-							if (column_index >= 0)
+							if (try idx = res.column_index(column))
 							{
-								read_field_in{$FieldType}(#allocator, res, (sz)column_index, &#row.$field)!;
+								#columns[*#next].set(idx);
+							}
+						$else
+							if (try column_index = #columns[*#next].get())
+							{
+								read_field_in{$FieldType}(#allocator, res, column_index, &#row.$field)!;
 							}
 						$endif
 						*#next = *#next + 1;
@@ -333,7 +337,7 @@ macro void? @walk_fields($Type, $find, sql::Result res, #allocator, #row, #colum
 *>
 struct RowColumns <Row>
 {
-	int[@column_count(Row)] at;
+	Maybe{sz}[@column_count(Row)] at;
 }
 
 <*
@@ -347,15 +351,15 @@ struct RowColumns <Row>
 	A result that is read row by row should have its columns found once, and
 	every row read by `scan_row_at`:
 
-	    sql::RowColumns{Listing} columns = sql::row_columns{Listing}(res);
+	    sql::RowColumns{Item} columns = sql::row_columns{Item}(res);
 	    while (res.next())
 	    {
-	        Listing listing;
-	        sql::scan_row_at{Listing}(columns, tmem, res, &listing)!;
+	        Item item;
+	        sql::scan_row_at{Item}(columns, tmem, res, &item)!;
 	    }
 
 	@param res : "The result, on a row or not"
-	@return "The position of the column of every field, -1 where there is none"
+	@return "The position of the column of every field, unset where there is none"
 *>
 fn RowColumns{Row} row_columns(sql::Result res) <Row>
 {
@@ -403,18 +407,13 @@ fn void? scan_row(sql::Result res, Row* row) <Row>
 }
 
 // The text of the column `column` of the current row of `res`, viewed where
-// the result keeps it, and whether the column is NULL.
+// the result keeps it, or `NOT_FOUND~` when the column is SQL NULL.
 //
-// Only an empty text can be the text of a NULL column, so whether it is one
-// is only asked then: the MySQL driver fetches a column to answer either.
-//
-// @param is_null : "Set when the column is NULL"
-// @return "The text of the column, empty when the column is NULL"
-fn String column_of(sql::Result res, sz column, bool* is_null)
+// @return "The text of the column, or NOT_FOUND~ when the column is NULL"
+fn String? column_of(sql::Result res, sz column)
 {
-	String text = res.column_text(column);
-	*is_null = text.len == 0 && res.column_is_null(column);
-	return text;
+	Maybe{String} text = res.column_text(column)!;
+	return text.get();
 }
 
 // Reads the column `column` of the current row of `res` into `*value`, a
@@ -427,9 +426,17 @@ fn String column_of(sql::Result res, sz column, bool* is_null)
 // cannot be scanned included.
 fn void? read_value(Allocator allocator, sql::Result res, sz column, Single* value) <Single>
 {
-	bool is_null = false;
-	String raw = column_of(res, column, &is_null);
-	convert_value_in(allocator, raw, is_null, any_make(value, Single::typeid))!;
+	String? raw = column_of(res, column);
+	if (catch err = raw)
+	{
+		if (err != NOT_FOUND)
+		{
+			return err~;
+		}
+		convert_value_in(allocator, "", true, any_make(value, Single::typeid))!;
+		return;
+	}
+	convert_value_in(allocator, raw, false, any_make(value, Single::typeid))!;
 }
 
 // Reads the column `column` of the current row of `res` into `*field`, a
@@ -441,10 +448,13 @@ fn void? read_field_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 {
 	$if FieldType::is_generic(Maybe):
 		var $Inner = FieldType::generic_args[0];
-		bool is_null = false;
-		String raw = column_of(res, column, &is_null);
-		if (is_null)
+		String? raw = column_of(res, column);
+		if (catch err = raw)
 		{
+			if (err != NOT_FOUND)
+			{
+				return err~;
+			}
 			field.reset();
 			return;
 		}
@@ -455,11 +465,12 @@ fn void? read_field_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 		$endif
 		field.has_value = true;
 		return;
-	$endif
-	$if holds_many(FieldType):
-		read_many_in{FieldType}(allocator, res, column, field)!;
 	$else
-		read_value{FieldType}(allocator, res, column, field)!;
+		$if holds_many(FieldType):
+			read_many_in{FieldType}(allocator, res, column, field)!;
+		$else
+			read_value{FieldType}(allocator, res, column, field)!;
+		$endif
 	$endif
 }
 
@@ -472,13 +483,15 @@ fn void? read_field_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 // value's strings, arrays and pointees live on tmem (json_c3 is tmem-only), so
 // `release_scanned_in` skips jsonb fields — they die with the temp pool, never
 // freed to the scan allocator.
-fn void? read_jsonb_in(Allocator allocator, sql::Result res, sz column, FieldType* field) <FieldType>
+fn void? read_jsonb_in(Allocator allocator @unused, sql::Result res, sz column, FieldType* field) <FieldType>
 {
-	(void)allocator;
-	bool is_null = false;
-	String raw = column_of(res, column, &is_null);
-	if (is_null)
+	String? raw = column_of(res, column);
+	if (catch err = raw)
 	{
+		if (err != NOT_FOUND)
+		{
+			return err~;
+		}
 		$if FieldType::is_generic(Maybe):
 			field.reset();
 		$else
@@ -493,13 +506,20 @@ fn void? read_jsonb_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 	$if FieldType::is_generic(Maybe):
 		var $Doc = FieldType::generic_args[0];
 		$Doc? inner_parsed = json_c3::from_json{$Doc}(raw);
-		if (catch inner_parsed) return PARSE_ERROR~;
+		if (catch inner_parsed)
+		{
+			return PARSE_ERROR~;
+		}
 		field.set(inner_parsed);
 		return;
+	$else
+		FieldType? parsed = json_c3::from_json{FieldType}(raw);
+		if (catch parsed)
+		{
+			return PARSE_ERROR~;
+		}
+		*field = parsed;
 	$endif
-	FieldType? parsed = json_c3::from_json{FieldType}(raw);
-	if (catch parsed) return PARSE_ERROR~;
-	*field = parsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -516,14 +536,9 @@ fn void? read_jsonb_in(Allocator allocator, sql::Result res, sz column, FieldTyp
 // @param is_null : "Set when the column is NULL"
 // @return "The elements, taken from the allocator"
 // @return? PARSE_ERROR : "The column is not an array of Elem"
-fn Elem[]? read_elements_in(Allocator allocator, sql::Result res, sz column, bool* is_null) <Elem>
+fn Elem[]? read_elements_in(Allocator allocator, sql::Result res, sz column) <Elem>
 {
-	bool absent = false;
-	String text = column_of(res, column, &absent);
-	*is_null = absent;
-	Elem[] empty = {};
-	if (absent) return empty;
-
+	String text = column_of(res, column)!;
 	return parse_array_in{Elem}(allocator, text);
 }
 
@@ -580,13 +595,17 @@ fn void? read_many_in(Allocator allocator, sql::Result res, sz column, Field* fi
 		var $Inner = Field::inner;
 		$if $Inner::is_generic(List):
 			var $Elem = $Inner::generic_args[0];
-			bool is_null = false;
-			$Elem[] elements = read_elements_in{$Elem}(allocator, res, column, &is_null)!;
-			if (is_null)
+			$Elem[]? made = read_elements_in{$Elem}(allocator, res, column);
+			if (catch err = made)
 			{
-				*field = null;
-				return;
+				if (err == NOT_FOUND)
+				{
+					*field = null;
+					return;
+				}
+				return err~;
 			}
+			$Elem[] elements = made;
 			if (*field == null)
 			{
 				*field = alloc::new(allocator, List{$Elem});
@@ -595,33 +614,57 @@ fn void? read_many_in(Allocator allocator, sql::Result res, sz column, Field* fi
 			clear_list_in{$Elem}(allocator, *field);
 			fill_list_in{$Elem}(allocator, *field, elements);
 		$else
-				var $Elem = $Inner::inner;
-				bool is_null = false;
-				$Elem[] elements = read_elements_in{$Elem}(allocator, res, column, &is_null)!;
-				if (is_null)
+			var $Elem = $Inner::inner;
+			$Elem[]? made = read_elements_in{$Elem}(allocator, res, column);
+			if (catch err = made)
+			{
+				if (err == NOT_FOUND)
 				{
 					*field = null;
 					return;
 				}
-				if (*field == null)
-				{
-					// A null pointer receives a slice of its own, as a pointer
-					// to any other scanned value does.
-					*field = alloc::new(allocator, $Elem[]);
-				}
-				**field = elements;
+				return err~;
+			}
+			$Elem[] elements = made;
+			if (*field == null)
+			{
+				*field = alloc::new(allocator, $Elem[]);
+			}
+			**field = elements;
 		$endif
 	$else
 		$if Field::is_generic(List):
 			var $Elem = Field::generic_args[0];
-			bool is_null = false;
-			$Elem[] elements = read_elements_in{$Elem}(allocator, res, column, &is_null)!;
+			$Elem[]? made = read_elements_in{$Elem}(allocator, res, column);
+			$Elem[] elements = {};
+			if (catch err = made)
+			{
+				if (err != NOT_FOUND)
+				{
+					return err~;
+				}
+			}
+			else
+			{
+				elements = made;
+			}
 			clear_list_in{$Elem}(allocator, field);
 			fill_list_in{$Elem}(allocator, field, elements);
 		$else
 			var $Elem = Field::inner;
-			bool is_null = false;
-			$Elem[] elements = read_elements_in{$Elem}(allocator, res, column, &is_null)!;
+			$Elem[]? made = read_elements_in{$Elem}(allocator, res, column);
+			$Elem[] elements = {};
+			if (catch err = made)
+			{
+				if (err != NOT_FOUND)
+				{
+					return err~;
+				}
+			}
+			else
+			{
+				elements = made;
+			}
 			*field = elements;
 		$endif
 	$endif
@@ -642,16 +685,25 @@ macro bool @reads_column($Type, #name)
 					$if $field.has_tag("sql_name"):
 						column = $field.get_tag("sql_name");
 					$endif
-					if (column == #name) read = true;
+					if (column == #name)
+					{
+						read = true;
+					}
 				$else
 					$if holds_fields($FieldType):
-						if (@reads_column($FieldType, #name)) read = true;
+						if (@reads_column($FieldType, #name))
+						{
+							read = true;
+						}
 					$else
 						String column = $field.name;
 						$if $field.has_tag("sql_name"):
 							column = $field.get_tag("sql_name");
 						$endif
-						if (column == #name) read = true;
+						if (column == #name)
+						{
+							read = true;
+						}
 					$endif
 				$endif
 			$endif
@@ -679,26 +731,24 @@ macro bool @reads_column($Type, #name)
 fn String[] unread_columns(sql::Result res) <Row>
 {
 	sz columns = res.num_columns();
-	String[] none = {};
-	if (columns == 0) return none;
+	if (columns == 0)
+	{
+		return {};
+	}
 
-	String[] names = mem::new_array(String, columns);
-	sz count = 0;
+	List{String} names;
+	names.init(mem, 0);
+	defer names.free();
 	for (sz i = 0; i < columns; i++)
 	{
-		String name = res.column_name(i);
-		if (@reads_column(Row, name)) continue;
-
-		names[count] = name.copy(mem);
-		count++;
+		String name = res.column_name(i) ?? "";
+		if (@reads_column(Row, name))
+		{
+			continue;
+		}
+		names.push(name.copy(mem));
 	}
-	if (count == 0)
-	{
-		// Nothing to hand out: the array goes, so that an empty answer owns no memory.
-		mem::free(names.ptr);
-		return none;
-	}
-	return names[0 : count];
+	return names.to_array(mem);
 }
 
 // Appends to `names` the column that every field of `$Type` reads, to any
@@ -756,24 +806,22 @@ fn String[] repeated_fields() <Row>
 	defer columns.free();
 	@collect_columns(Row, &columns);
 
-	// The names are listed in a `List` on `mem`, whose backing array is
-	// handed out as the answer: the caller releases it as it releases any
-	// array, which is why the list is not freed here. Nothing is reserved
-	// up front, so a row that repeats nothing allocates nothing.
 	List{String} names;
 	names.init(mem, 0);
-	for (sz i = 0; i < columns.len(); i++)
+	defer names.free();
+	foreach (i, col : columns)
 	{
-		// A name that an earlier field reads already is a repeat. It goes in
-		// the list once, at the second field that reads it.
-		if (!array::contains(columns.array_view()[0 : i], columns[i]))
+		if (!array::contains(columns.array_view()[0 : i], col))
 		{
 			continue;
 		}
-		if (names.contains(columns[i])) continue;
-		names.push(columns[i].copy(mem));
+		if (names.contains(col))
+		{
+			continue;
+		}
+		names.push(col.copy(mem));
 	}
-	return names.array_view();
+	return names.to_array(mem);
 }
 
 <*
@@ -799,7 +847,7 @@ fn String[] repeated_fields() <Row>
 
 	    mem::@pool_init(mem, 8 * mem::MB)
 	    {
-	        List{Listing} rows = sql::query_rows_in(tmem, conn, cmd, (long)42)!;
+	        List{Item} rows = sql::query_rows_in(tmem, conn, cmd, (long)42)!;
 	        foreach (&row : rows)
 	        {
 	            // [... use row ...]
@@ -820,7 +868,7 @@ fn String[] repeated_fields() <Row>
 
 	    allocators::BackedArenaAllocator*? arena = allocators::new_backed_allocator(mem::MB, mem);
 	    if (catch arena) return;
-	    List{Listing} rows = sql::query_rows_in((Allocator)arena, conn, cmd)!;
+	    List{Item} rows = sql::query_rows_in((Allocator)arena, conn, cmd)!;
 	    // [... use rows ...]
 	    arena.destroy();
 
@@ -857,17 +905,21 @@ fn List{Row}? scan_result_in(Allocator allocator, sql::Result res, sz expected_r
 	RowColumns{Row} columns = row_columns{Row}(res);
 
 	List{Row} rows;
-	rows.init(allocator, expected_rows > 0 ? expected_rows : 16);
+	sz initial_capacity = 16;
+	if (expected_rows > 0)
+	{
+		initial_capacity = expected_rows;
+	}
+	rows.init(allocator, initial_capacity);
 	while (res.next())
 	{
 		Row row;
 		if (catch err = scan_row_at{Row}(columns, allocator, res, &row))
 		{
 			// Release the rows that were scanned already, and this one.
-			for (sz i = 0; i < rows.len(); i++)
+			foreach (&scanned : rows)
 			{
-				Row scanned = rows[i];
-				release_scanned_in{Row}(allocator, &scanned);
+				release_scanned_in{Row}(allocator, scanned);
 			}
 			release_scanned_in{Row}(allocator, &row);
 			rows.free();
@@ -881,10 +933,9 @@ fn List{Row}? scan_result_in(Allocator allocator, sql::Result res, sz expected_r
 	// failure is answered instead.
 	if (catch err = res.finished())
 	{
-		for (sz i = 0; i < rows.len(); i++)
+		foreach (&scanned : rows)
 		{
-			Row scanned = rows[i];
-			release_scanned_in{Row}(allocator, &scanned);
+			release_scanned_in{Row}(allocator, scanned);
 		}
 		rows.free();
 		return err~;
@@ -1097,28 +1148,29 @@ fn void release_field(Allocator allocator, Ty* value) <Ty>
 			$endif
 		}
 		return;
-	$endif
-	$if holds_fields(Ty):
-		// A struct inside the struct: its fields are released the same way.
-		release_scanned_in{Ty}(allocator, value);
 	$else
-		$if may_scan(Ty):
-			$if Ty::kind == TypeKind.POINTER:
-				var $Inner = Ty::inner;
-				if (*value != null)
-				{
-					$if holds_many($Inner):
-						release_many_in{$Inner}(allocator, *value);
-					$else
-						release_value{$Inner}(allocator, *value);
-					$endif
-					alloc::free(allocator, *value);
-				}
-			$else
-				$if holds_many(Ty):
-					release_many_in{Ty}(allocator, value);
+		$if holds_fields(Ty):
+			// A struct inside the struct: its fields are released the same way.
+			release_scanned_in{Ty}(allocator, value);
+		$else
+			$if may_scan(Ty):
+				$if Ty::kind == TypeKind.POINTER:
+					var $Inner = Ty::inner;
+					if (*value != null)
+					{
+						$if holds_many($Inner):
+							release_many_in{$Inner}(allocator, *value);
+						$else
+							release_value{$Inner}(allocator, *value);
+						$endif
+						alloc::free(allocator, *value);
+					}
 				$else
-					release_value{Ty}(allocator, value);
+					$if holds_many(Ty):
+						release_many_in{Ty}(allocator, value);
+					$else
+						release_value{Ty}(allocator, value);
+					$endif
 				$endif
 			$endif
 		$endif

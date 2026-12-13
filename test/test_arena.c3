@@ -10,6 +10,7 @@ module arenatest @feat(!NO_PQ);
 import std::io;
 import std::time;
 import std::collections::list;
+import std::collections::maybe;
 import sql;
 import testconfig;
 import decodetypes;
@@ -119,8 +120,8 @@ const String WHOLE_ROW = `SELECT 7::bigint AS id, $1::text AS title, $2::text AS
 	UNION ALL
 	SELECT 8, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL`;
 
-const String WHOLE_TITLE = "Imóvel em Dom Giocondo, Rio Branco - AC";
-const String WHOLE_DESCRIPTION = "Sala comercial para locação na Rua Rio de Janeiro, uma das avenidas mais valorizadas de Rio Branco - AC (bairro Dom Giocondo).";
+const String WHOLE_TITLE = "Blue Widget № 7, Café Crème - Lisbon";
+const String WHOLE_DESCRIPTION = "A sturdy blue widget with a crème finish, sold at the café on Augusta Street, one of the busiest streets of Lisbon (Baixa district).";
 
 // True when the two values behind the pointers are both absent, or both
 // present and equal.
@@ -200,8 +201,8 @@ macro void @assert_filled_row(#row)
 	assert((#row).tags.len == 4 && (#row).tags[0] == "a b" && (#row).tags[1] == "c\"d" && (#row).tags[2] == "e\\f" && (#row).tags[3] == "NULL",
 		"tags should hold four strings, holds %d", (#row).tags.len);
 	assert((#row).numbers.size == 2 && (#row).numbers[0] == 4 && (#row).numbers[1] == 5, "numbers should hold 4 and 5");
-	assert((#row).names != null && (*(#row).names).size == 2 && (*(#row).names)[0] == "um" && (*(#row).names)[1] == "dois",
-		"names should hold um and dois");
+	assert((#row).names != null && (*(#row).names).size == 2 && (*(#row).names)[0] == "one" && (*(#row).names)[1] == "two",
+		"names should hold one and two");
 	assert((#row).owner.owner_id == 11 && (#row).owner.email == "ada@example.org", "owner should be 11 and ada@example.org");
 	assert((#row).owner.note != null && *(#row).owner.note == "a note", "owner.note is not the note");
 	assert((#row).page == 0, "page has no column, and was %d", (#row).page);
@@ -233,7 +234,7 @@ fn void test_both_paths_read_the_same_values() @test
 
 		// The heap, as `query_rows` reads it.
 		List{Whole}? made_heap = sql::query_rows_in{Whole}(mem, conn, WHOLE_ROW,
-			WHOLE_TITLE, WHOLE_DESCRIPTION, "2800.5", "{35,5986,5988}", `{"a b","c\"d","e\\f","NULL"}`, "{4,5}", `{"um","dois"}`);
+			WHOLE_TITLE, WHOLE_DESCRIPTION, "2800.5", "{35,5986,5988}", `{"a b","c\"d","e\\f","NULL"}`, "{4,5}", `{"one","two"}`);
 		if (catch err = made_heap) { assert(false, "query_rows_in on the heap failed: %s", err); }
 		List{Whole} heap = made_heap;
 		assert(heap.len() == 2, "The query should return two rows, got %d", (long)heap.len());
@@ -247,7 +248,7 @@ fn void test_both_paths_read_the_same_values() @test
 @a_pool(mem, 256 * 1024)
 		{
 			List{Whole}? made_pooled = sql::query_rows_in{Whole}(tmem, conn, WHOLE_ROW,
-				WHOLE_TITLE, WHOLE_DESCRIPTION, "2800.5", "{35,5986,5988}", `{"a b","c\"d","e\\f","NULL"}`, "{4,5}", `{"um","dois"}`);
+				WHOLE_TITLE, WHOLE_DESCRIPTION, "2800.5", "{35,5986,5988}", `{"a b","c\"d","e\\f","NULL"}`, "{4,5}", `{"one","two"}`);
 			if (catch err = made_pooled) { assert(false, "query_rows_in in the pool failed: %s", err); }
 			List{Whole} pooled = made_pooled;
 			assert(pooled.len() == 2, "The query should return two rows, got %d", (long)pooled.len());
@@ -297,8 +298,8 @@ fn void test_scan_row_in_a_pool() @test
 		sql::Connection conn = opened;
 		defer conn.close();
 
-		Result? made = conn.query(`SELECT 1::bigint AS id, '{4,5}'::bigint[] AS numbers, '{"um","dois"}'::text[] AS names
-			UNION ALL SELECT 2::bigint, '{6}'::bigint[], '{"tres"}'::text[]`);
+		Result? made = conn.query(`SELECT 1::bigint AS id, '{4,5}'::bigint[] AS numbers, '{"one","two"}'::text[] AS names
+			UNION ALL SELECT 2::bigint, '{6}'::bigint[], '{"three"}'::text[]`);
 		if (catch err = made) { assert(false, "query failed: %s", err); }
 		Result res = made;
 		defer res.close();
@@ -309,7 +310,7 @@ fn void test_scan_row_in_a_pool() @test
 			assert(res.next(), "Expected the first row, got none");
 			if (catch err = sql::scan_row_in{Refilled}(tmem, res, &row)) { assert(false, "scan_row_in failed: %s", err); }
 			assert(row.id == 1 && row.numbers.size == 2 && row.numbers[0] == 4 && row.numbers[1] == 5, "The first read should hold 4 and 5");
-			assert(row.names != null && (*row.names).size == 2 && (*row.names)[0] == "um" && (*row.names)[1] == "dois", "The first read should hold um and dois");
+			assert(row.names != null && (*row.names).size == 2 && (*row.names)[0] == "one" && (*row.names)[1] == "two", "The first read should hold one and two");
 
 			// The second row goes into the same struct, in the same pool: the
 			// strings of the first read stay in the pool until it goes.
@@ -319,7 +320,7 @@ fn void test_scan_row_in_a_pool() @test
 			assert(row.id == 2, "id should be 2, was %d", row.id);
 			assert(row.numbers.size == 1 && row.numbers[0] == 6, "The second read should hold 6 alone, holds %d", (long)row.numbers.size);
 			assert(row.names == list, "The list behind the pointer should be the one of the first read");
-			assert((*row.names).size == 1 && (*row.names)[0] == "tres", "The second read should hold tres alone, holds %s", (*row.names)[0]);
+			assert((*row.names).size == 1 && (*row.names)[0] == "three", "The second read should hold three alone, holds %s", (*row.names)[0]);
 		};
 	};
 }
@@ -439,15 +440,15 @@ struct Kept
 	String text;
 }
 
-fn void? Kept.decode(&self, ZString raw_value) @dynamic
+fn void? Kept.decode(&self, String raw_value) @dynamic
 {
-	long? cents = raw_value.str_view().to_long();
+	long? cents = raw_value.to_long();
 	if (catch err = cents)
 	{
 		return sql::PARSE_ERROR~;
 	}
 	self.cents = cents;
-	self.text = raw_value.str_view().copy(mem);
+	self.text = raw_value.copy(mem);
 }
 
 // The type by value, as a slice and as a list.
@@ -544,9 +545,9 @@ const sz COUNTED_ROWS = 2000;
 // its bytes and a header of its own.
 const sz COUNTED_POOL = 1024 * 1024;
 
-const String COUNTED_ROWS_COMMAND = `SELECT 'Imóvel ' || n AS title, 'Rio Branco' AS city,
-	'Rua Rio de Janeiro, ' || n AS street,
-	'Sala comercial para locação na Rua Rio de Janeiro, uma das avenidas mais valorizadas de Rio Branco - AC (bairro Dom Giocondo).' AS note
+const String COUNTED_ROWS_COMMAND = `SELECT 'Crème widget ' || n AS title, 'Lisbon' AS city,
+	'Augusta Street, ' || n AS street,
+	'A sturdy blue widget with a crème finish, sold at the café on Augusta Street, one of the busiest streets of Lisbon (Baixa district).' AS note
 	FROM generate_series(1, 2000) AS n`;
 
 // Asserts that the rows are the ones the command answers.
@@ -555,9 +556,9 @@ macro void @assert_counted_rows(#rows)
 	assert((#rows).len() == COUNTED_ROWS, "The query should return %d rows, got %d", (long)COUNTED_ROWS, (long)(#rows).len());
 	Texts first = (#rows)[0];
 	Texts last = (#rows)[COUNTED_ROWS - 1];
-	assert(first.title == "Imóvel 1" && first.city == "Rio Branco" && first.street == "Rua Rio de Janeiro, 1", "The first row is '%s', '%s', '%s'", first.title, first.city, first.street);
+	assert(first.title == "Crème widget 1" && first.city == "Lisbon" && first.street == "Augusta Street, 1", "The first row is '%s', '%s', '%s'", first.title, first.city, first.street);
 	assert(first.note == WHOLE_DESCRIPTION, "The note of the first row came back altered");
-	assert(last.title == "Imóvel 2000" && last.street == "Rua Rio de Janeiro, 2000", "The last row is '%s', '%s'", last.title, last.street);
+	assert(last.title == "Crème widget 2000" && last.street == "Augusta Street, 2000", "The last row is '%s', '%s'", last.title, last.street);
 }
 
 fn void test_the_heap_path_allocates_for_every_string() @test
@@ -702,20 +703,53 @@ macro void @check_column_text(#conn, #command)
 	defer res.close();
 
 	// Before the first row there is nothing to view.
-	assert(res.column_text(0).len == 0, "Before the first row the text should be empty, is '%s'", res.column_text(0));
-	assert(!res.column_is_null(0), "Before the first row NULL should not be answered, but it was");
+	if (catch err = res.column_text(0))
+	{
+		assert(err == sql::ILLEGAL_COLUMN_ACCESS, "Before the first row expected ILLEGAL_COLUMN_ACCESS, got %s", err);
+	}
+	else
+	{
+		assert(false, "Before the first row column_text should refuse");
+	}
+	if (catch err = res.column_is_null(0))
+	{
+		assert(err == sql::ILLEGAL_COLUMN_ACCESS, "Before the first row expected ILLEGAL_COLUMN_ACCESS, got %s", err);
+	}
+	else
+	{
+		assert(false, "Before the first row column_is_null should refuse");
+	}
 	assert(res.next(), "Expected a row, got none");
 
-	assert(res.column_text(0) == "one" && !res.column_is_null(0), "a should be one, is '%s'", res.column_text(0));
-	assert(res.column_text(1).len == 0, "b is NULL, so its text should be empty, but is '%s'", res.column_text(1));
-	assert(res.column_is_null(1), "b is NULL, but NULL was not answered for it");
-	assert(res.column_text(2) == "2" && !res.column_is_null(2), "c should be 2, is '%s'", res.column_text(2));
+	Maybe{String} text0 = res.column_text(0)!!;
+	assert((text0.get() ?? "") == "one" && !res.column_is_null(0)!!, "a should be one, is '%s'", text0.get() ?? "");
+	Maybe{String} text1 = res.column_text(1)!!;
+	assert(!@ok(text1.get()), "b is NULL, so its text should be empty");
+	assert(res.column_is_null(1)!!, "b is NULL, but NULL was not answered for it");
+	Maybe{String} text2 = res.column_text(2)!!;
+	assert((text2.get() ?? "") == "2" && !res.column_is_null(2)!!, "c should be 2, is '%s'", text2.get() ?? "");
 	// An empty text is not a NULL.
-	assert(res.column_text(3).len == 0, "An empty text should be empty, but is '%s'", res.column_text(3));
-	assert(!res.column_is_null(3), "An empty text is not a NULL, but NULL was answered for it");
+	Maybe{String} text3 = res.column_text(3)!!;
+	assert(@ok(text3.get()) && (text3.get() ?? "x").len == 0, "An empty text should be empty");
+	assert(!res.column_is_null(3)!!, "An empty text is not a NULL, but NULL was answered for it");
 
 	// A column the result does not have.
-	assert(res.column_text(4).len == 0 && !res.column_is_null(4), "A column the result does not have should be empty, is '%s'", res.column_text(4));
+	if (catch err = res.column_text(4))
+	{
+		assert(err == sql::ILLEGAL_COLUMN_ACCESS, "Missing column expected ILLEGAL_COLUMN_ACCESS, got %s", err);
+	}
+	else
+	{
+		assert(false, "A column the result does not have should refuse");
+	}
+	if (catch err = res.column_is_null(4))
+	{
+		assert(err == sql::ILLEGAL_COLUMN_ACCESS, "Missing column expected ILLEGAL_COLUMN_ACCESS, got %s", err);
+	}
+	else
+	{
+		assert(false, "A column the result does not have should refuse");
+	}
 
 	// The views above are not valid any more once the result moves on: they
 	// look into memory that the driver may reuse for the next row. Nothing
@@ -723,9 +757,30 @@ macro void @check_column_text(#conn, #command)
 	assert(!res.next(), "Expected no second row");
 
 	// Past the last row there is nothing to view.
-	assert(res.column_text(0).len == 0, "Past the last row the text should be empty, is '%s'", res.column_text(0));
-	assert(!res.column_is_null(0), "Past the last row NULL should not be answered, but it was");
-	assert(!res.column_is_null(1), "Past the last row NULL should not be answered for b either, but it was");
+	if (catch err = res.column_text(0))
+	{
+		assert(err == sql::ILLEGAL_COLUMN_ACCESS, "Past the last row expected ILLEGAL_COLUMN_ACCESS, got %s", err);
+	}
+	else
+	{
+		assert(false, "Past the last row column_text should refuse");
+	}
+	if (catch err = res.column_is_null(0))
+	{
+		assert(err == sql::ILLEGAL_COLUMN_ACCESS, "Past the last row expected ILLEGAL_COLUMN_ACCESS, got %s", err);
+	}
+	else
+	{
+		assert(false, "Past the last row column_is_null should refuse");
+	}
+	if (catch err = res.column_is_null(1))
+	{
+		assert(err == sql::ILLEGAL_COLUMN_ACCESS, "Past the last row expected ILLEGAL_COLUMN_ACCESS, got %s", err);
+	}
+	else
+	{
+		assert(false, "Past the last row column_is_null should refuse");
+	}
 }
 
 fn void test_column_text_of_postgres() @test
@@ -753,8 +808,8 @@ fn void test_column_text_of_postgres() @test
 			sz length = 0;
 			for (sz i = 0; i < 1000; i++)
 			{
-				length += res.column_text(0).len;
-				if (res.column_is_null(0)) length = 0;
+				length += ((res.column_text(0)!!).get() ?? "").len;
+				if (res.column_is_null(0)!!) length = 0;
 			}
 			assert(length == 1000 * 1000, "The thousand views should each show the whole text, but showed %d bytes altogether", (long)length);
 			assert(heap.acquires == 0 && heap.releases == 0, "A view should take nothing from the heap, but %d allocations were made", (long)heap.acquires);
@@ -780,8 +835,9 @@ fn void test_column_text_of_sqlite() @test @feat(!NO_SQLITE)
 		Result zeros = made;
 		defer zeros.close();
 		assert(zeros.next(), "Expected a row, got none");
-		assert(zeros.column_text(0).len == 3, "char(97, 0, 98) is three bytes, the view shows %d", (long)zeros.column_text(0).len);
-		assert(zeros.column_text(0)[0] == 'a' && zeros.column_text(0)[1] == 0 && zeros.column_text(0)[2] == 'b', "The view does not show the text as stored");
+		String zeros_text = (zeros.column_text(0)!!).get() ?? "";
+		assert(zeros_text.len == 3, "char(97, 0, 98) is three bytes, the view shows %d", (long)zeros_text.len);
+		assert(zeros_text[0] == 'a' && zeros_text[1] == 0 && zeros_text[2] == 'b', "The view does not show the text as stored");
 	};
 }
 
@@ -840,7 +896,7 @@ fn void test_sqlite_rows_in_a_pool() @test @feat(!NO_SQLITE)
 // "benchmark" that compiles the sources and the tests, or directly:
 //
 //     c3c compile-benchmark --libdir lib --lib pq --lib sqlite3 \
-//         -L /opt/homebrew/opt/libpq/lib -L /opt/homebrew/opt/sqlite/lib \
+//         -L <libpq-lib-dir> -L <sqlite-lib-dir> \
 //         src/sql/*.c3 src/pq/sql_impl.c3 src/pq/prepared.c3 src/pq/pq_more.c3i \
 //         src/sqlite/sql_impl.c3 test/test_arena.c3 test/test_config.c3 test/decode_types.c3
 //
@@ -874,10 +930,10 @@ const sz TIMED_ROWS = 10000;
 // Room for the ten thousand rows, the list that holds them included.
 const sz TIMED_POOL = 16 * 1024 * 1024;
 
-const String TIMED_COMMAND = `SELECT 'Imóvel ' || n || ' para locação' AS title, 'Rio Branco' AS city,
-	'Rua Rio de Janeiro, ' || n AS street, 'Bairro Dom Giocondo' AS neighborhood,
-	'Sala comercial para locação na Rua Rio de Janeiro, uma das avenidas mais valorizadas de Rio Branco - AC (bairro Dom Giocondo).' AS note,
-	'AC' || (1000000 + n) AS code
+const String TIMED_COMMAND = `SELECT 'Crème widget ' || n || ' for sale' AS title, 'Lisbon' AS city,
+	'Augusta Street, ' || n AS street, 'Baixa district' AS neighborhood,
+	'A sturdy blue widget with a crème finish, sold at the café on Augusta Street, one of the busiest streets of Lisbon (Baixa district).' AS note,
+	'LX' || (1000000 + n) AS code
 	FROM generate_series(1, 10000) AS n`;
 
 // The connection of the benchmarks, opened once for them all.
@@ -1012,7 +1068,7 @@ fn void bench_texts_in_a_megabyte_pool() @benchmark
 }
 
 // ---------------------------------------------------------------------------
-// A row as wide as a table of listings: 71 columns, all of them texts
+// A row as wide as a table of items: 71 columns, all of them texts
 // ---------------------------------------------------------------------------
 
 struct Wide
@@ -1036,7 +1092,7 @@ struct Wide
 	int limit;
 }
 
-// The rows of the table of the site, and the columns of it that hold texts.
+// The rows of a wide table, and the columns of it that hold texts.
 const sz WIDE_ROWS = 4732;
 const sz WIDE_COLUMNS = 71;
 
@@ -1053,7 +1109,7 @@ fn String wide_command()
 	for (sz i = 1; i <= WIDE_COLUMNS; i++)
 	{
 		cmd.append(i == 1 ? "SELECT " : ", ");
-		cmd.appendf("'Texto da coluna %d, linha ' || n AS c%02d", (long)i, (int)i);
+		cmd.appendf("'Column %d text, row ' || n AS c%02d", (long)i, (int)i);
 	}
 	cmd.appendf(" FROM generate_series(1, %d) AS n", (long)WIDE_ROWS);
 	return cmd.copy_str(mem);

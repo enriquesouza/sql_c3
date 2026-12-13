@@ -9,17 +9,17 @@ struct Money
 	String currency;
 }
 
-fn void? Money.decode(&self, ZString raw_value) @dynamic
+fn void? Money.decode(&self, String raw_value) @dynamic
 {
-	self.cents = raw_value.str_view().to_long()!!;
+	self.cents = raw_value.to_long()!!;
 }
 
 // A distinct type of a type the scanner reads by itself, with its own `decode`.
 typedef Sku = long;
 
-fn void? Sku.decode(&self, ZString raw_value) @dynamic
+fn void? Sku.decode(&self, String raw_value) @dynamic
 {
-	*self = (Sku)(raw_value.str_view().to_long()!!);
+	*self = (Sku)(raw_value.to_long()!!);
 }
 
 // A struct without `decode`, which cannot be scanned.

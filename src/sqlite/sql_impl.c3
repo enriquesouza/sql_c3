@@ -5,6 +5,7 @@
 //     c3c build -D NO_SQLITE
 module sql_sqlite @feat(!NO_SQLITE);
 
+import std::collections::maybe;
 import std::io;
 import sqlite3;
 import sql;
@@ -173,7 +174,7 @@ fn void SqliteConnection.close(&self) @dynamic
 	// finalized, so closing the connection first, and the result after, is
 	// safe: the result's finalize is what closes the connection for real.
 	sqlite3_close_v2(self.conn);
-	mem::free(self._last_error.ptr);
+	self._last_error.free(mem);
 	mem::free(self);
 }
 
@@ -243,21 +244,22 @@ fn void? SqliteConnection.bind_parameters(&self, SqliteStmt stmt, args...)
 // Compiles `command`, leaving the prepared statement in `stmt`.
 //
 // @return? COMMAND_FAILED : "SQLite could not compile the command"
-fn void? SqliteConnection.prepare(&self, String command, SqliteStmt* stmt)
+fn SqliteStmt? SqliteConnection.prepare(&self, String command)
 {
 	ZString command_copy = command.zstr_copy(mem);
 	defer mem::free(command_copy);
-	if (sqlite3::prepare_v2(self.conn, command_copy, -1, stmt, null) != sqlite3::SqliteResult.OK)
+	SqliteStmt stmt;
+	if (sqlite3::prepare_v2(self.conn, command_copy, -1, &stmt, null) != sqlite3::SqliteResult.OK)
 	{
 		self.set_last_error();
 		return sql::COMMAND_FAILED~;
 	}
+	return stmt;
 }
 
 fn sql::Result? SqliteConnection.query(&self, String command, args...) @dynamic
 {
-	SqliteStmt stmt;
-	self.prepare(command, &stmt)!;
+	SqliteStmt stmt = self.prepare(command)!;
 
 	if (catch err = self.bind_parameters(stmt, ...args))
 	{
@@ -293,22 +295,22 @@ fn void SqliteConnection.set_driver_error(&self, String message)
 	with a second statement is refused, and as nothing was run yet, nothing ran.
 
 	@param command : "The text of one statement"
-	@param stmt : "Receives the compiled statement"
+	@return "The compiled statement"
 	@return? sql::COMMAND_FAILED : "SQLite could not compile the command, the command is empty, or a second statement follows the first"
 *>
-fn void? SqliteConnection.prepare_single(&self, String command, SqliteStmt* stmt)
+fn SqliteStmt? SqliteConnection.prepare_single(&self, String command)
 {
 	ZString command_copy = command.zstr_copy(mem);
 	defer mem::free(command_copy);
+	SqliteStmt stmt;
 	ZString tail;
-	if (sqlite3::prepare_v2(self.conn, command_copy, -1, stmt, &tail) != sqlite3::SqliteResult.OK)
+	if (sqlite3::prepare_v2(self.conn, command_copy, -1, &stmt, &tail) != sqlite3::SqliteResult.OK)
 	{
 		self.set_last_error();
 		return sql::COMMAND_FAILED~;
 	}
 
-	// Only blanks and comments: there is no statement to bind the parameters to.
-	if (*stmt == null)
+	if (stmt == null)
 	{
 		self.set_driver_error("A command with parameters is empty: there is no statement to bind them to");
 		return sql::COMMAND_FAILED~;
@@ -316,13 +318,17 @@ fn void? SqliteConnection.prepare_single(&self, String command, SqliteStmt* stmt
 
 	SqliteStmt next = null;
 	sqlite3::SqliteResult status = sqlite3::prepare_v2(self.conn, tail, -1, &next, null);
-	if (next != null) sqlite3::finalize(next);
+	if (next != null)
+	{
+		sqlite3::finalize(next);
+	}
 	if (status != sqlite3::SqliteResult.OK || next != null)
 	{
-		sqlite3::finalize(*stmt);
+		sqlite3::finalize(stmt);
 		self.set_driver_error("A command with parameters must be a single statement: SQLite would run the first one only, so none was run");
 		return sql::COMMAND_FAILED~;
 	}
+	return stmt;
 }
 
 fn sz? SqliteConnection.exec(&self, String command, args...) @dynamic
@@ -345,8 +351,7 @@ fn sz? SqliteConnection.exec(&self, String command, args...) @dynamic
 	}
 
 	// With parameters the command is one statement: several would not all run.
-	SqliteStmt stmt;
-	self.prepare_single(command, &stmt)!;
+	SqliteStmt stmt = self.prepare_single(command)!;
 	defer sqlite3::finalize(stmt);
 
 	self.bind_parameters(stmt, ...args)!;
@@ -420,22 +425,25 @@ fn sz SqliteResult.num_columns(&self) @dynamic
 }
 
 // The name points into the statement: read it before `close`.
-fn String SqliteResult.column_name(&self, sz fieldnum) @dynamic
+fn String? SqliteResult.column_name(&self, sz fieldnum) @dynamic
 {
-	if (fieldnum < 0 || fieldnum >= self.column_count) return "";
+	if (fieldnum < 0 || fieldnum >= self.column_count)
+	{
+		return sql::ILLEGAL_COLUMN_ACCESS~;
+	}
 	return sqlite3_column_name(self.stmt, (CInt)fieldnum).str_view();
 }
 
-fn int SqliteResult.column_index(&self, String name) @dynamic
+fn sz? SqliteResult.column_index(&self, String name) @dynamic
 {
-	for (CInt i = 0; i < (CInt)self.column_count; i++)
+	for (sz i = 0; i < self.column_count; i++)
 	{
-		if (sqlite3_column_name(self.stmt, i).str_view() == name)
+		if (sqlite3_column_name(self.stmt, (CInt)i).str_view() == name)
 		{
-			return (int)i;
+			return i;
 		}
 	}
-	return -1;
+	return NOT_FOUND~;
 }
 
 fn bool SqliteResult.next(&self) @dynamic
@@ -511,33 +519,35 @@ fn bool SqliteResult.has_field(&self, sz fieldnum)
 }
 
 // A view into the text SQLite keeps for the statement, until the next step.
-fn String SqliteResult.column_text(&self, sz fieldnum) @dynamic
+fn Maybe{String}? SqliteResult.column_text(&self, sz fieldnum) @dynamic
 {
-	// Before the first row, past the last one, or on a column the result does
-	// not have, there is nothing to view.
-	if (!self.has_field(fieldnum)) return "";
-	if (sqlite3::column_type(self.stmt, (CInt)fieldnum) == sqlite3::SqliteColumnType.NULL) return "";
+	if (!self.has_field(fieldnum))
+	{
+		return sql::ILLEGAL_COLUMN_ACCESS~;
+	}
+	if (sqlite3::column_type(self.stmt, (CInt)fieldnum) == sqlite3::SqliteColumnType.NULL)
+	{
+		return maybe::EMPTY{String};
+	}
 
-	// The text is taken with the length SQLite gives: a view would stop at the
-	// first zero byte, and the rest of the text would be lost.
 	ZString text = sqlite3::column_text(self.stmt, (CInt)fieldnum);
 	sz len = (sz)sqlite3::column_bytes(self.stmt, (CInt)fieldnum);
-	return (String)((char*)text)[0 : len];
+	return maybe::value{String}((String)((char*)text)[0 : len]);
 }
 
-fn bool SqliteResult.column_is_null(&self, sz fieldnum) @dynamic
+fn bool? SqliteResult.column_is_null(&self, sz fieldnum) @dynamic
 {
-	if (!self.has_field(fieldnum)) return false;
+	if (!self.has_field(fieldnum))
+	{
+		return sql::ILLEGAL_COLUMN_ACCESS~;
+	}
 	return sqlite3::column_type(self.stmt, (CInt)fieldnum) == sqlite3::SqliteColumnType.NULL;
 }
 
-// The rows come one step at a time, and counting them would walk them all:
-// the size of the answer is not known upfront, and whoever asks gets zeros.
-fn sql::AnswerSize SqliteResult.answer_size(&self) @dynamic
+fn sql::AnswerSize? SqliteResult.answer_size(&self) @dynamic
 {
 	(void)self;
-	sql::AnswerSize none = { .rows = 0, .bytes = 0 };
-	return none;
+	return sql::NOT_IMPLEMENTED~;
 }
 
 fn void SqliteResult.close(&self) @dynamic

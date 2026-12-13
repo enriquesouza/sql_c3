@@ -1,13 +1,6 @@
-// PostgreSQL driver, on top of the `pq` binding (libpq).
-//
-// The module is compiled unless the feature NO_PQ is set. That makes it
-// possible to use sql_c3 on a machine without libpq:
-//     c3c build -D NO_PQ
-//
-// Commands that run often can be registered as prepared statements, which the
-// server then runs without parsing and planning them again: see prepared.c3.
 module sql_pq @feat(!NO_PQ);
 
+import std::collections::maybe;
 import std::io;
 import pq;
 import sql;
@@ -32,15 +25,8 @@ struct PostgresConnection (sql::Connection)
 	String _last_sqlstate;
 	bool _tx_in_progress;
 
-	// What this connection did about each statement of the registry, by the
-	// index of the statement there. A prepared statement belongs to one
-	// connection, so its mark belongs to the connection too.
 	PreparedMark[MAX_PREPARED_STATEMENTS] prepared_marks;
 }
-
-// ---------------------------------------------------------------------------
-// Driver
-// ---------------------------------------------------------------------------
 
 fn void Postgres.free(&self) @dynamic
 {
@@ -55,16 +41,13 @@ fn void register_postgres() @init @private
 fn sql::Connection? Postgres.open(&self, String connection_string) @dynamic
 {
 	(void)self;
-	// The connection is made by `open_pg_connection`: bounded by the deadline
-	// of the settings, and with the session settings in its startup message,
-	// so they hold from the first statement of the connection. The pool
-	// reconnects through here too, and gets both.
 	PGconn? opened = open_pg_connection(connection_string);
 	if (catch err = opened)
 	{
-		// A deadline that passed is not a property of the server: from the
-		// caller's side it is a connection that could not be made.
-		if (err == CONNECT_TIMED_OUT) return sql::CONNECTION_FAILURE~;
+		if (err == CONNECT_TIMED_OUT)
+		{
+			return sql::CONNECTION_FAILURE~;
+		}
 		return err~;
 	}
 	PGconn conn = opened;
@@ -75,15 +58,8 @@ fn sql::Connection? Postgres.open(&self, String connection_string) @dynamic
 	return c;
 }
 
-// ---------------------------------------------------------------------------
-// Connection
-// ---------------------------------------------------------------------------
-
 fn void? PostgresConnection.ping(&self) @dynamic
 {
-	// An empty query is the cheapest round trip to the server. It changes
-	// nothing, and fails when the connection is gone. The connection itself is
-	// tested, not a new one.
 	PGresult res = pq::exec(self.conn, "");
 	defer pq::clear(res);
 	if (res == null || pq::result_status(res) != pq::ExecStatusType.EMPTY_QUERY)
@@ -95,8 +71,8 @@ fn void? PostgresConnection.ping(&self) @dynamic
 fn void PostgresConnection.close(&self) @dynamic
 {
 	pq::finish(self.conn);
-	mem::free(self._last_error.ptr);
-	mem::free(self._last_sqlstate.ptr);
+	self._last_error.free(mem);
+	self._last_sqlstate.free(mem);
 	mem::free(self);
 }
 
@@ -105,8 +81,6 @@ fn String PostgresConnection.last_error(&self) @dynamic
 	return self._last_error;
 }
 
-// The five characters are in the failed result, as `PQresultErrorField` gives
-// them. `set_last_error` keeps a copy.
 fn String PostgresConnection.last_sqlstate(&self) @dynamic
 {
 	return self._last_sqlstate;
@@ -123,12 +97,13 @@ fn String PostgresConnection.last_sqlstate(&self) @dynamic
 *>
 fn bool PostgresConnection.is_dead(&self) @dynamic
 {
-	if (self == null) return true;
+	if (self == null)
+	{
+		return true;
+	}
 	return !self.connected();
 }
 
-// Whether libpq still counts the connection as working. PQstatus sends
-// nothing: it reads the state libpq keeps of the connection.
 fn bool PostgresConnection.connected(&self)
 {
 	return pq::status(self.conn) == pq::ConnStatusType.OK;
@@ -144,8 +119,8 @@ fn bool PostgresConnection.connected(&self)
 *>
 fn void PostgresConnection.set_last_error(&self, PGresult res)
 {
-	mem::free(self._last_error.ptr);
-	mem::free(self._last_sqlstate.ptr);
+	self._last_error.free(mem);
+	self._last_sqlstate.free(mem);
 
 	ZString message = pq::result_error_message(res);
 	if (res == null || message.str_view().len == 0)
@@ -154,27 +129,25 @@ fn void PostgresConnection.set_last_error(&self, PGresult res)
 	}
 	self._last_error = message.str_view().copy(mem);
 
-	String sqlstate = result_sqlstate(res);
-	// Without a SQLSTATE the field is an empty string that owns nothing: a
-	// literal must not go there, since closing the connection releases it.
-	String none = {};
-	self._last_sqlstate = sqlstate.len == 0 ? none : sqlstate.copy(mem);
+	if (try sqlstate = result_sqlstate(res) && sqlstate.len > 0)
+	{
+		self._last_sqlstate = sqlstate.copy(mem);
+	}
+	else
+	{
+		self._last_sqlstate = {};
+	}
 
-	// The server ended the transaction when the connection went away, even if
-	// it went away while the driver still counted the transaction as open.
-	if (!self.connected()) self._tx_in_progress = false;
+	if (!self.connected())
+	{
+		self._tx_in_progress = false;
+	}
 }
 
-// Forgets what belonged to the session of a connection: the transaction it
-// had open, and the statements it prepared. A session ends with its connection,
-// so this is for a connection that starts one.
 fn void PostgresConnection.reset_session(&self)
 {
 	self._tx_in_progress = false;
-	foreach (&mark : self.prepared_marks)
-	{
-		*mark = PreparedMark.NOT_PREPARED;
-	}
+	self.prepared_marks[..] = PreparedMark.NOT_PREPARED;
 }
 
 // Answers a result the server accepted: COMMAND_OK or TUPLES_OK. Any other
@@ -240,7 +213,10 @@ fn PGresult? PostgresConnection.bind_parameters_and_exec(&self, String command, 
 	DString[] texts = mem::new_array(DString, args.len);
 	defer
 	{
-		foreach (&text : texts) (void)text.free();
+		foreach (&text : texts)
+		{
+			text.free();
+		}
 		mem::free(texts.ptr);
 		mem::free(param_values.ptr);
 	}
@@ -248,20 +224,29 @@ fn PGresult? PostgresConnection.bind_parameters_and_exec(&self, String command, 
 	foreach (idx, val : args)
 	{
 		any value = sql::param_value(val);
-		if (sql::param_is_null(value)) continue;
+		if (sql::param_is_null(value))
+		{
+			continue;
+		}
 		texts[idx].init(mem);
-		if (catch texts[idx].appendf("%s", value)) return sql::PARAM_BINDING_FAILED~;
+		if (catch texts[idx].appendf("%s", value))
+		{
+			return sql::PARAM_BINDING_FAILED~;
+		}
 
 		// A text parameter reaches libpq as a zero-ended string: a zero byte
 		// inside it would cut it short, without anyone noticing.
-		if (texts[idx].str_view().contains_char('\0')) return sql::PARAM_BINDING_FAILED~;
+		if (texts[idx].str_view().contains_char('\0'))
+		{
+			return sql::PARAM_BINDING_FAILED~;
+		}
 		param_values[idx] = texts[idx].zstr_view();
 	}
 
 	// The registry is walked by the pointers of its commands, which costs one
 	// comparison per registered statement.
-	RegisteredStatement* statement = find_registered(command.ptr);
-	if (statement == null)
+	RegisteredStatement*? statement = find_registered(command);
+	if (catch statement)
 	{
 		return self.run_params(command, param_values);
 	}
@@ -300,9 +285,15 @@ fn sz? PostgresConnection.exec(&self, String command, args...) @dynamic
 
 	// The count is the last number of the tag.
 	String affected = pq::cmd_tuples(result).str_view();
-	if (affected.len == 0) return 0;
+	if (affected.len == 0)
+	{
+		return 0;
+	}
 	ulong? parsed = affected.to_ulong();
-	if (catch parsed) return sql::PARSE_ERROR~;
+	if (catch parsed)
+	{
+		return sql::PARSE_ERROR~;
+	}
 	return (sz)parsed;
 }
 
@@ -385,48 +376,52 @@ fn sz PostgresResult.num_columns(&self) @dynamic
 	return (sz)self.col_count;
 }
 
-fn String PostgresResult.column_name(&self, sz fieldnum) @dynamic
+fn String? PostgresResult.column_name(&self, sz fieldnum) @dynamic
 {
-	// Out of range libpq answers nothing.
-	if (fieldnum < 0 || fieldnum >= (sz)self.col_count) return "";
+	if (fieldnum < 0 || fieldnum >= (sz)self.col_count)
+	{
+		return sql::ILLEGAL_COLUMN_ACCESS~;
+	}
 	return pq::fname(self.result, (CInt)fieldnum).str_view();
 }
 
-fn int PostgresResult.column_index(&self, String name) @dynamic
+fn sz? PostgresResult.column_index(&self, String name) @dynamic
 {
-	// -1 when the result has no column with this name. The names are compared
-	// as PQfnumber compares them: a name that carries a double quote is
-	// quoted, and what stands between its quotes is compared exactly; a name
-	// without quotes is compared ignoring the case of ASCII letters, one by
-	// one and as they are — PQfnumber takes a zero-ended copy of the name,
-	// and a read asks for the column of every field. The leftmost column of
-	// a name wins, in both cases.
-	if (name.len == 0) return -1;
+	if (name.len == 0)
+	{
+		return NOT_FOUND~;
+	}
 
 	if (name.contains_char('"'))
 	{
-		// The quotes come off: one at each end, if they stand there. What is
-		// between them is the name of the column, letter for letter.
 		String wanted = name.strip_prefix("\"").strip_suffix("\"");
 		if (wanted.len == 0)
 		{
-			return -1;
+			return NOT_FOUND~;
 		}
 		for (CInt i = 0; i < self.col_count; i++)
 		{
-			if (pq::fname(self.result, i).str_view() == wanted) return (int)i;
+			if (pq::fname(self.result, i).str_view() == wanted)
+			{
+				return (sz)i;
+			}
 		}
-		return -1;
+		return NOT_FOUND~;
 	}
 
 	for (CInt i = 0; i < self.col_count; i++)
 	{
 		String column = pq::fname(self.result, i).str_view();
-		// Letters that differ in case take the same number of bytes.
-		if (column.len != name.len) continue;
-		if (column.compare_to_ignore_case(name) == 0) return (int)i;
+		if (column.len != name.len)
+		{
+			continue;
+		}
+		if (column.compare_to_ignore_case(name) == 0)
+		{
+			return (sz)i;
+		}
 	}
-	return -1;
+	return NOT_FOUND~;
 }
 
 fn bool PostgresResult.next(&self) @dynamic
@@ -479,25 +474,31 @@ fn bool PostgresResult.has_field(&self, sz fieldnum)
 }
 
 // A view into the result, which libpq keeps until the result is cleared.
-fn String PostgresResult.column_text(&self, sz fieldnum) @dynamic
+fn Maybe{String}? PostgresResult.column_text(&self, sz fieldnum) @dynamic
 {
-	// Before the first row, past the last one, or on a column the result does
-	// not have, there is nothing to view.
-	if (!self.has_field(fieldnum)) return "";
-	if (pq::getisnull(self.result, self.current_row, (CInt)fieldnum)) return "";
-	// The text libpq hands out is ended by a zero byte.
-	return pq::getvalue(self.result, self.current_row, (CInt)fieldnum).str_view();
+	if (!self.has_field(fieldnum))
+	{
+		return sql::ILLEGAL_COLUMN_ACCESS~;
+	}
+	if (pq::getisnull(self.result, self.current_row, (CInt)fieldnum))
+	{
+		return maybe::EMPTY{String};
+	}
+	return maybe::value{String}(pq::getvalue(self.result, self.current_row, (CInt)fieldnum).str_view());
 }
 
-fn bool PostgresResult.column_is_null(&self, sz fieldnum) @dynamic
+fn bool? PostgresResult.column_is_null(&self, sz fieldnum) @dynamic
 {
-	if (!self.has_field(fieldnum)) return false;
+	if (!self.has_field(fieldnum))
+	{
+		return sql::ILLEGAL_COLUMN_ACCESS~;
+	}
 	return pq::getisnull(self.result, self.current_row, (CInt)fieldnum);
 }
 
 // The answer is whole in the client by the time a query returns — libpq
 // buffered it — so its size is known before any row is read.
-fn sql::AnswerSize PostgresResult.answer_size(&self) @dynamic
+fn sql::AnswerSize? PostgresResult.answer_size(&self) @dynamic
 {
 	sql::AnswerSize size = { .rows = (sz)self.row_count, .bytes = 0 };
 	for (CInt row = 0; row < self.row_count; row++)

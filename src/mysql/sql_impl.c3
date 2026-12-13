@@ -1,24 +1,16 @@
-// MySQL driver, on top of the `mysql8` binding (libmysqlclient).
-//
-// The module is only compiled when the feature MYSQL is set, which also
-// requires the `mysql8` binding among the dependencies of the project:
-//     c3c build -D MYSQL
-// That keeps sql_c3 usable on a machine without libmysqlclient.
 module sql_mysql @feat(MYSQL);
 
+import std::collections::maybe;
+import std::encoding::hex;
 import std::io;
 import mysql8;
 import sql;
 
-// Start of the MYSQL_FIELD structure of libmysqlclient. Its first member is
-// the name of the column. The binding returns a pointer to it as `void*`.
 struct MysqlFieldHead
 {
 	ZString name;
 }
 
-// Not declared by the `mysql8` binding. Answers the SQLSTATE of the last
-// error, five characters, or "00000" when there was none.
 extern fn ZString mysql_sqlstate(Mysql mysql) @cname("mysql_sqlstate");
 
 struct MysqlDriver (sql::Driver)
@@ -31,26 +23,13 @@ struct MysqlResult (sql::Result)
 	CUInt num_fields;
 	MysqlStmt stmt;
 	MysqlRes metadata;
-
-	// Set by `next` when the fetch ended the rows, or failed. From then on
-	// `next` answers false without fetching again, and `finished` answers a
-	// fault when `failed` is set.
+	bool on_row;
 	bool ended;
 	bool failed;
-
-	// The connection of the statement, which `next` tells of a failure.
 	MysqlConnection* connection;
-
-	// The text of the column fetched last. `column_text` is a view of it,
-	// which lives until another column is fetched, or until `close`.
 	DString value;
 }
 
-// What `stmt_fetch` answers for a row that was fetched from the server but
-// does not fit the bound result buffers: MYSQL_DATA_TRUNCATED from mysql.h.
-// The buffers of `query` are empty on purpose, since every value is read one
-// at a time with `stmt_fetch_column`, so the library answers this for every
-// row of a result.
 const CInt MYSQL_DATA_TRUNCATED = 101;
 
 struct MysqlConnection (sql::Connection)
@@ -61,18 +40,12 @@ struct MysqlConnection (sql::Connection)
 	bool autocommit;
 }
 
-// The parameters bound to a statement, together with the memory that keeps
-// them valid until the statement has been executed.
 struct MysqlParams
 {
-	MysqlBind* binds;
+	MysqlBind[] binds;
 	ZString[] texts;
 	bool[] nulls;
 }
-
-// ---------------------------------------------------------------------------
-// Driver
-// ---------------------------------------------------------------------------
 
 fn void MysqlDriver.free(&self) @dynamic
 {
@@ -80,22 +53,14 @@ fn void MysqlDriver.free(&self) @dynamic
 	mem::free(self);
 }
 
-// Whether the client library started. It is found out once, when the program
-// loads: mysql_library_init is not thread safe, so it cannot be left to the
-// threads that open connections.
 bool client_library_started @private;
 
 fn void register_mysql() @init @private
 {
-	// Zero is success. On anything else the library is not usable, and
-	// `MysqlDriver.open` refuses every connection.
 	client_library_started = mysql8::library_init(0, null, null) == 0;
 	sql::register_driver("mysql", mem::new(MysqlDriver));
 }
 
-// The parts of a connection string that a connection is made with, each a
-// zero-ended copy on the heap, which `free` releases:
-//     mysql://user:password@host:port/database
 struct MysqlTarget
 {
 	ZString host;
@@ -127,48 +92,46 @@ fn void MysqlTarget.free(&self)
 *>
 fn ZString? percent_decode_zstr(String text)
 {
-	// The length is counted first, so that the copy is made in one piece.
-	sz len = 0;
-	sz i = 0;
-	while (i < text.len)
+	if (text.contains_char('\0'))
 	{
-		char c = text[i];
-		if (c == '%')
-		{
-			if (i + 2 >= text.len || !text[i + 1].is_xdigit() || !text[i + 2].is_xdigit())
-			{
-				return sql::CONNECTION_FAILURE~;
-			}
-			if (text[i + 1] == '0' && text[i + 2] == '0') return sql::CONNECTION_FAILURE~;
-			i += 3;
-		}
-		else
-		{
-			if (c == 0) return sql::CONNECTION_FAILURE~;
-			i++;
-		}
-		len++;
+		return sql::CONNECTION_FAILURE~;
+	}
+	if (!text.contains_char('%'))
+	{
+		return text.zstr_copy(mem);
 	}
 
-	char[] decoded = mem::new_array(char, len + 1);
-	decoded[len] = 0;
-	i = 0;
-	sz written = 0;
-	while (i < text.len)
+	DString out = dstring::new_with_capacity(mem, text.len);
+	defer out.free();
+
+	String rest = text;
+	while (try pct = rest.index_of_char('%'))
 	{
-		char c = text[i];
-		if (c == '%')
+		if (pct > 0)
 		{
-			c = (char)(text[i + 1].from_hex() * 16 + text[i + 2].from_hex());
-			i += 3;
+			out.append_string(rest[:pct]);
 		}
-		else
+		if (pct + 2 >= rest.len)
 		{
-			i++;
+			return sql::CONNECTION_FAILURE~;
 		}
-		decoded[written++] = c;
+		char[1] decoded_byte;
+		if (catch hex::decode_into(decoded_byte[..], rest[pct + 1 : 2]))
+		{
+			return sql::CONNECTION_FAILURE~;
+		}
+		if (decoded_byte[0] == 0)
+		{
+			return sql::CONNECTION_FAILURE~;
+		}
+		out.append_char(decoded_byte[0]);
+		rest = rest[pct + 3 ..];
 	}
-	return (ZString)decoded.ptr;
+	if (rest.len > 0)
+	{
+		out.append_string(rest);
+	}
+	return out.copy_zstr(mem);
 }
 
 <*
@@ -184,40 +147,37 @@ fn ZString? percent_decode_zstr(String text)
 	which needs the temp allocator: that is main-thread only, and a pool opens
 	its connections from the threads that use it.
 
-	@param self : "Receives the parts. Release them with `free`"
 	@param connection_string : "The connection string as a URL"
+	@return "The parts. Release them with `free`"
 	@return? sql::CONNECTION_FAILURE : "The string is not a connection string: it has no ://, a part is malformed or the port is not a port"
 *>
-fn void? MysqlTarget.read(MysqlTarget* self, String connection_string)
+fn MysqlTarget? read_mysql_target(String connection_string)
 {
-	*self = {};
-	defer catch self.free();
+	MysqlTarget target = {};
+	defer catch target.free();
 
-	// Only blanks, or no scheme before ://: there is no host to connect to.
 	String url = connection_string.trim();
 	sz? scheme_end = url.index_of("://");
-	if (catch scheme_end) return sql::CONNECTION_FAILURE~;
+	if (catch scheme_end)
+	{
+		return sql::CONNECTION_FAILURE~;
+	}
 	String rest = url[scheme_end + 3 ..];
 
-	// The authority ends where the path, the query or the fragment begins. A
-	// range in C3 keeps its last character, so what ends before one is written
-	// with a length.
 	sz authority_end = rest.index_of_chars("/?#") ?? rest.len;
 	String authority = rest[0:authority_end];
 	String tail = rest[authority_end ..];
 
 	String userinfo = authority;
 	String hostport = "";
-	sz at = authority.index_of_char('@') ?? authority.len;
-	if (at < authority.len)
+	if (try at = authority.index_of_char('@'))
 	{
 		userinfo = authority[0:at];
 		hostport = authority[at + 1 ..];
 	}
 	String user = userinfo;
 	String password = "";
-	sz colon = userinfo.index_of_char(':') ?? userinfo.len;
-	if (colon < userinfo.len)
+	if (try colon = userinfo.index_of_char(':'))
 	{
 		user = userinfo[0:colon];
 		password = userinfo[colon + 1 ..];
@@ -227,37 +187,57 @@ fn void? MysqlTarget.read(MysqlTarget* self, String connection_string)
 	String port_text = "";
 	if (hostport.starts_with("["))
 	{
-		sz close = hostport.index_of_char(']') ?? 0;
-		if (close == 0) return sql::CONNECTION_FAILURE~;
+		sz? close = hostport.index_of_char(']');
+		if (catch close)
+		{
+			return sql::CONNECTION_FAILURE~;
+		}
 		host = hostport[1:close - 1];
 		String after = hostport[close + 1 ..];
 		if (after.len > 0)
 		{
-			if (after[0] != ':') return sql::CONNECTION_FAILURE~;
+			if (after[0] != ':')
+			{
+				return sql::CONNECTION_FAILURE~;
+			}
 			port_text = after[1..];
 		}
 	}
 	else
 	{
-		sz port_colon = hostport.index_of_char(':') ?? hostport.len;
-		host = hostport[0:port_colon];
-		if (port_colon < hostport.len) port_text = hostport[port_colon + 1 ..];
+		if (try port_colon = hostport.index_of_char(':'))
+		{
+			host = hostport[0:port_colon];
+			port_text = hostport[port_colon + 1 ..];
+		}
+		else
+		{
+			host = hostport;
+		}
 	}
 
 	int port = 3306;
 	if (port_text.len > 0)
 	{
 		int? parsed = port_text.to_int();
-		if (catch parsed) return sql::CONNECTION_FAILURE~;
+		if (catch parsed)
+		{
+			return sql::CONNECTION_FAILURE~;
+		}
 		port = parsed;
-		if (port < 1 || port > 65535) return sql::CONNECTION_FAILURE~;
+		if (port < 1 || port > 65535)
+		{
+			return sql::CONNECTION_FAILURE~;
+		}
 	}
 	foreach (c : host)
 	{
-		if (c.is_cntrl()) return sql::CONNECTION_FAILURE~;
+		if (c.is_cntrl())
+		{
+			return sql::CONNECTION_FAILURE~;
+		}
 	}
 
-	// The path is the database name, without its leading slash.
 	String database = "";
 	if (tail.len > 0 && tail[0] == '/')
 	{
@@ -265,25 +245,22 @@ fn void? MysqlTarget.read(MysqlTarget* self, String connection_string)
 		database = tail[1 : database_end - 1];
 	}
 
-	self.host = percent_decode_zstr(host)!;
-	self.user = percent_decode_zstr(user)!;
-	self.password = percent_decode_zstr(password)!;
-	self.database = percent_decode_zstr(database)!;
-	self.port = (CUInt)port;
+	target.host = percent_decode_zstr(host)!;
+	target.user = percent_decode_zstr(user)!;
+	target.password = percent_decode_zstr(password)!;
+	target.database = percent_decode_zstr(database)!;
+	target.port = (CUInt)port;
+	return target;
 }
 
 fn sql::Connection? MysqlDriver.open(&self, String connection_string) @dynamic
 {
-	// The client library did not start when the program loaded.
 	if (!client_library_started)
 	{
 		return sql::CONNECTION_FAILURE~;
 	}
 
-	// The connection string is a URL: mysql://user:password@host:port/database.
-	// Its parts have to live until the client library has read them.
-	MysqlTarget target = {};
-	MysqlTarget.read(&target, connection_string)!;
+	MysqlTarget target = read_mysql_target(connection_string)!;
 	defer target.free();
 
 	Mysql mysql = mysql8::init(null);
@@ -322,8 +299,8 @@ fn void? MysqlConnection.ping(&self) @dynamic
 fn void MysqlConnection.close(&self) @dynamic
 {
 	mysql8::close(self.conn);
-	mem::free(self._last_error.ptr);
-	mem::free(self._last_sqlstate.ptr);
+	self._last_error.free(mem);
+	self._last_sqlstate.free(mem);
 	mem::free(self);
 }
 
@@ -348,10 +325,10 @@ fn bool MysqlConnection.is_dead(&self) @dynamic
 // owns the original texts and overwrites them, so both are copied.
 fn void MysqlConnection.set_last_error(&self)
 {
-	mem::free(self._last_error.ptr);
-	mem::free(self._last_sqlstate.ptr);
-	self._last_error = mysql8::error(self.conn).str_view().copy(mem);
-	self._last_sqlstate = mysql_sqlstate(self.conn).str_view().copy(mem);
+	self._last_error.free(mem);
+	self._last_sqlstate.free(mem);
+	self._last_error = mysql8::error(self.conn).copy(mem);
+	self._last_sqlstate = mysql_sqlstate(self.conn).copy(mem);
 }
 
 // Not declared by the `mysql8` binding. The message and the SQLSTATE of the
@@ -364,10 +341,10 @@ extern fn ZString mysql_stmt_sqlstate(MysqlStmt stmt) @cname("mysql_stmt_sqlstat
 // statement has to be open still.
 fn void MysqlConnection.set_last_stmt_error(&self, MysqlStmt stmt)
 {
-	mem::free(self._last_error.ptr);
-	mem::free(self._last_sqlstate.ptr);
-	self._last_error = mysql_stmt_error(stmt).str_view().copy(mem);
-	self._last_sqlstate = mysql_stmt_sqlstate(stmt).str_view().copy(mem);
+	self._last_error.free(mem);
+	self._last_sqlstate.free(mem);
+	self._last_error = mysql_stmt_error(stmt).copy(mem);
+	self._last_sqlstate = mysql_stmt_sqlstate(stmt).copy(mem);
 }
 
 // Binds `args` to the parameters of the statement, all of them as text.
@@ -382,6 +359,7 @@ fn MysqlParams? bind_parameters(MysqlStmt stmt, args...)
 	MysqlBind[] binds = mem::new_array(MysqlBind, args.len);
 	ZString[] texts = mem::new_array(ZString, args.len);
 	bool[] nulls = mem::new_array(bool, args.len);
+	defer catch free_parameters(binds, texts, nulls);
 
 	foreach (idx, val : args)
 	{
@@ -396,25 +374,18 @@ fn MysqlParams? bind_parameters(MysqlStmt stmt, args...)
 		{
 			DString text;
 			text.init(mem);
-			defer (void)text.free();
+			defer text.free();
 
 			if (catch err = text.appendf("%s", value))
 			{
-				free_parameters(binds.ptr, texts, nulls);
 				return err~;
 			}
 
-			// A text parameter reaches the client library as a zero-ended
-			// string: a zero byte inside it would cut it short, without anyone
-			// noticing. The parameter is refused instead.
 			if (text.str_view().contains_char('\0'))
 			{
-				free_parameters(binds.ptr, texts, nulls);
 				return sql::PARAM_BINDING_FAILED~;
 			}
 
-			// The text is copied, since it has to outlive the call that
-			// binds it: the statement is executed later.
 			texts[idx] = text.copy_zstr(mem);
 			bind.buffer_type = mysql8::FieldType.STRING;
 			bind.buffer = texts[idx];
@@ -423,17 +394,15 @@ fn MysqlParams? bind_parameters(MysqlStmt stmt, args...)
 		binds[idx] = bind;
 	}
 
-	// The library answers zero for success, which as a bool is false.
 	if (mysql8::stmt_bind_param(stmt, binds.ptr))
 	{
-		free_parameters(binds.ptr, texts, nulls);
 		return sql::UNSUPPORTED_BIND_TYPE~;
 	}
 
-	return { .binds = binds.ptr, .texts = texts, .nulls = nulls };
+	return { .binds = binds, .texts = texts, .nulls = nulls };
 }
 
-fn void free_parameters(MysqlBind* binds, ZString[] texts, bool[] nulls)
+fn void free_parameters(MysqlBind[] binds, ZString[] texts, bool[] nulls)
 {
 	foreach (text : texts)
 	{
@@ -441,17 +410,14 @@ fn void free_parameters(MysqlBind* binds, ZString[] texts, bool[] nulls)
 	}
 	mem::free(texts.ptr);
 	mem::free(nulls.ptr);
-	mem::free(binds);
+	mem::free(binds.ptr);
 }
 
-// Releases the parameters and the statement of a command that was executed.
-// `params` may be null: the parameters are usually released as soon as the
-// command was executed, which `prepare_bind_and_execute` does.
-fn void release_statement(MysqlStmt stmt, MysqlRes metadata, MysqlParams* params)
+fn void release_statement(MysqlStmt stmt, MysqlRes metadata, Maybe{MysqlParams} params = {})
 {
-	if (params != null)
+	if (try p = params.get())
 	{
-		free_parameters(params.binds, params.texts, params.nulls);
+		free_parameters(p.binds, p.texts, p.nulls);
 	}
 	mysql8::stmt_free_result(stmt);
 	if (metadata != null)
@@ -521,7 +487,10 @@ fn sql::Result? MysqlConnection.query(&self, String command, args...) @dynamic
 	bool keep = false;
 	defer
 	{
-		if (!keep) release_statement(stmt, metadata, null);
+		if (!keep)
+		{
+			release_statement(stmt, metadata);
+		}
 	};
 
 	MysqlResult* result = mem::new(MysqlResult);
@@ -563,7 +532,7 @@ fn sql::Result? MysqlConnection.query(&self, String command, args...) @dynamic
 fn sz? MysqlConnection.exec(&self, String command, args...) @dynamic
 {
 	MysqlStmt stmt = self.prepare_bind_and_execute(command, ...args)!;
-	defer release_statement(stmt, null, null);
+	defer release_statement(stmt, null);
 
 	CULong rows = mysql8::stmt_affected_rows(stmt);
 	// libmysqlclient answers (CULong)-1 for a command that affects no rows.
@@ -636,32 +605,35 @@ fn sz MysqlResult.num_columns(&self) @dynamic
 }
 
 // The name points into the metadata of the statement: read it before `close`.
-fn String MysqlResult.column_name(&self, sz fieldnum) @dynamic
+fn String? MysqlResult.column_name(&self, sz fieldnum) @dynamic
 {
-	if (self.metadata == null || fieldnum >= (sz)self.num_fields)
+	if (self.metadata == null || fieldnum < 0 || fieldnum >= (sz)self.num_fields)
 	{
-		return "";
+		return sql::ILLEGAL_COLUMN_ACCESS~;
 	}
 	MysqlFieldHead* field = mysql8::fetch_field_direct(self.metadata, (CUInt)fieldnum);
 	return field.name.str_view();
 }
 
-fn int MysqlResult.column_index(&self, String name) @dynamic
+fn sz? MysqlResult.column_index(&self, String name) @dynamic
 {
 	for (sz i = 0; i < (sz)self.num_fields; i++)
 	{
-		if (self.column_name(i) == name)
+		if (try col = self.column_name(i) && col == name)
 		{
-			return (int)i;
+			return i;
 		}
 	}
-	return -1;
+	return NOT_FOUND~;
 }
 
 fn bool MysqlResult.next(&self) @dynamic
 {
 	// A result ends once: nothing is fetched again after that.
-	if (self.ended) return false;
+	if (self.ended)
+	{
+		return false;
+	}
 
 	// 0 means a row was fetched; so does MYSQL_DATA_TRUNCATED, which is what
 	// the empty buffers of `query` make the library answer for every row.
@@ -669,13 +641,21 @@ fn bool MysqlResult.next(&self) @dynamic
 	// which `next` answers like the end of the rows: `finished` tells it
 	// apart.
 	CInt outcome = mysql8::stmt_fetch(self.stmt);
-	if (outcome == 0 || outcome == MYSQL_DATA_TRUNCATED) return true;
+	if (outcome == 0 || outcome == MYSQL_DATA_TRUNCATED)
+	{
+		self.on_row = true;
+		return true;
+	}
 
+	self.on_row = false;
 	self.ended = true;
 	self.failed = (outcome != mysql8::MYSQL_NO_DATA);
 	// The connection is told of the failure now, while its message is still
 	// the one of this fetch. `finished` only answers the fault.
-	if (self.failed) self.connection.set_last_error();
+	if (self.failed)
+	{
+		self.connection.set_last_error();
+	}
 	return false;
 }
 
@@ -701,19 +681,17 @@ fn void? MysqlResult.finished(&self) @dynamic
 	lives on the heap — not on the temporary allocator, which a thread other
 	than the main one does not have.
 
-	@param is_null : "Set when the column is NULL"
+	@return "The fetched text, or EMPTY when the column is NULL"
 	@return? sql::ILLEGAL_COLUMN_ACCESS : "The result has no such column"
 	@return? sql::UNKNOWN_ERROR : "libmysqlclient could not fetch the column"
 *>
-fn void? MysqlResult.fetch_text(&self, sz fieldnum, bool* is_null)
+fn Maybe{String}? MysqlResult.fetch_text(&self, sz fieldnum)
 {
-	if (fieldnum >= (sz)self.num_fields)
+	if (!self.on_row || fieldnum < 0 || fieldnum >= (sz)self.num_fields)
 	{
 		return sql::ILLEGAL_COLUMN_ACCESS~;
 	}
 
-	// The buffer is reused: it is cleared here, and grows after the first
-	// long value.
 	if (!self.value)
 	{
 		self.value.init(mem);
@@ -723,23 +701,19 @@ fn void? MysqlResult.fetch_text(&self, sz fieldnum, bool* is_null)
 		self.value.clear();
 	}
 
-	// One chunk of the column is read into this buffer on the stack: most
-	// values fit in it, and no allocation is made for them at all.
 	const sz CHUNK = 1024;
 	char[CHUNK] buffer;
 
 	CULong fetched = 0;
-	*is_null = false;
+	bool is_null = false;
 
 	MysqlBind bind = {};
 	bind.buffer_type = mysql8::FieldType.STRING;
 	bind.buffer = (void*)&buffer;
 	bind.buffer_length = (CULong)CHUNK;
 	bind.length = &fetched;
-	bind.is_null = is_null;
+	bind.is_null = &is_null;
 
-	// The length answers the size of the whole value on every call, and what
-	// was copied is the chunk that starts at the offset.
 	while (true)
 	{
 		if (mysql8::stmt_fetch_column(self.stmt, &bind, (CUInt)fieldnum, bind.offset) != 0)
@@ -747,46 +721,54 @@ fn void? MysqlResult.fetch_text(&self, sz fieldnum, bool* is_null)
 			return sql::UNKNOWN_ERROR~;
 		}
 		sz remaining = (sz)fetched - (sz)bind.offset;
-		if (remaining == 0) break;
+		if (remaining == 0)
+		{
+			break;
+		}
 		sz copied = min(remaining, CHUNK);
-		self.value.append((String)buffer[0 : copied]);
+		self.value.append_bytes(buffer[0 : copied]);
 		bind.offset += (CULong)copied;
-		if ((sz)bind.offset >= (sz)fetched) break;
+		if ((sz)bind.offset >= (sz)fetched)
+		{
+			break;
+		}
 	}
+
+	if (is_null)
+	{
+		return maybe::EMPTY{String};
+	}
+	return maybe::value{String}(self.value.str_view());
 }
 
 fn void? MysqlResult.scan_field(&self, sz fieldnum, any dest) @dynamic
 {
-	bool is_null = false;
-	self.fetch_text(fieldnum, &is_null)!;
-	sql::convert_value(self.value.str_view(), is_null, dest)!;
+	Maybe{String} value = self.fetch_text(fieldnum)!;
+	if (try text = value.get())
+	{
+		sql::convert_value(text, false, dest)!;
+	}
+	else
+	{
+		sql::convert_value("", true, dest)!;
+	}
 }
 
-// A view of the text fetched last, which lives until the next column is read.
-fn String MysqlResult.column_text(&self, sz fieldnum) @dynamic
+fn Maybe{String}? MysqlResult.column_text(&self, sz fieldnum) @dynamic
 {
-	// A column the result does not have, or that could not be fetched, has
-	// nothing to view.
-	bool is_null = false;
-	if (catch err = self.fetch_text(fieldnum, &is_null)) return "";
-	if (is_null) return "";
-	return self.value.str_view();
+	return self.fetch_text(fieldnum);
 }
 
-fn bool MysqlResult.column_is_null(&self, sz fieldnum) @dynamic
+fn bool? MysqlResult.column_is_null(&self, sz fieldnum) @dynamic
 {
-	bool is_null = false;
-	if (catch err = self.fetch_text(fieldnum, &is_null)) return false;
-	return is_null;
+	Maybe{String} value = self.fetch_text(fieldnum)!;
+	return !@ok(value.get());
 }
 
-// The rows are buffered in the client after `store_result`, but the text of
-// each value only exists as it is fetched: the size of the answer is not
-// known upfront, and whoever asks gets zeros.
-fn sql::AnswerSize MysqlResult.answer_size(&self) @dynamic
+fn sql::AnswerSize? MysqlResult.answer_size(&self) @dynamic
 {
-	sql::AnswerSize none = { .rows = 0, .bytes = 0 };
-	return none;
+	(void)self;
+	return sql::NOT_IMPLEMENTED~;
 }
 
 fn void? MysqlResult.scan(&self, dests...) @dynamic
@@ -799,8 +781,7 @@ fn void? MysqlResult.scan(&self, dests...) @dynamic
 
 fn void MysqlResult.close(&self) @dynamic
 {
-	MysqlParams none = {};
-	release_statement(self.stmt, self.metadata, &none);
+	release_statement(self.stmt, self.metadata);
 	self.value.free();
 	mem::free(self);
 }
