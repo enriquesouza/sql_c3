@@ -1,178 +1,220 @@
 # sql_c3
 
-A C3 SQL package, implementing an interface, types and utilities to handle SQL connections across different database vendors in a unified way.
+Unified SQL interface, connection pool, and compile-time struct scanner for [C3](https://c3-lang.org) (`0.8.x`) supporting PostgreSQL, SQLite 3, and MySQL 8+, with Lean 4 formal proofs ([`proofs/`](./proofs/README.md)).
 
-Database drivers can implement the `sql::Driver` interface and register themselves with the `sql` module. The `sql` module can then be used to create a connection and execute queries.
+- **Unified driver interface**: Swap between `"postgres"`, `"sqlite"`, and `"mysql"` using the same `sql::Connection`, `sql::Pool`, and `sql::Result` APIs.
+- **Compile-time struct mapping**: `sql::query_rows_in{Row}`, `sql::query_row_in{Row}`, and `sql::scan_row_in{Row}` map columns by name into typed C3 structs (including `DateTime`, `TzDateTime`, `Maybe{T}`, nested structs, and arrays).
+- **Arena-friendly**: `_in` query variants allocate row buffers and scanned strings directly in your request arena (`tmem` / custom `Allocator`).
+- **Thread-safe connection pool**: Mutex-guarded idle queue outside blocking `connect()` calls, rollback on release, dead-socket replacement, and bounded waiter queue.
+- **Lean 4 formally verified**: Strict integer, array, and timestamp parsers backed by 233 public (318 total) Lean 4 theorems and 5,553 conformance vectors.
 
-The database bindings are part of the [C3 vendor](https://github.com/c3lang/vendor) project. See [Installing](#installing) for instructions on how to obtain them.
+## Table of Contents
 
-**This project is WIP, use at your own risk.**
+- [Supported Databases](#supported-databases)
+- [Download & Install](#download--install)
+- [Quick Start](#quick-start)
+- [Implementation Examples](#implementation-examples)
+- [Connection Pool](#connection-pool)
+- [API, Scanning & Reflection](#api)
+- [Drivers](#drivers)
+- [Benchmarks](#benchmarks)
+- [Formal Verification](#formal-verification)
+- [License](#license)
 
-## Origins
+## Supported Databases
 
-This is a fork of [sql_c3](https://github.com/louis77/sql_c3) by **Louis Brauer**, published under the MIT license (see `LICENSE`). The fork keeps the interface, the drivers and the pool, and changes the rest:
+| Database | Driver ID | C Library | Status |
+| --- | --- | --- | --- |
+| PostgreSQL | `"postgres"` | `libpq` | Ported to C3 `0.8.x` and covered by live & mock tests |
+| SQLite 3 | `"sqlite"` | `sqlite3` | Ported to C3 `0.8.x` and covered by live & `:memory:` tests |
+| MySQL 8+ | `"mysql"` | `mysql-client` | Ported to C3 `0.8.x` (`-D MYSQL`; not tested against a live server on this version) |
 
-- It runs on **c3c 0.8**. The original targets c3c 0.6 and does not compile on 0.8.6.
-- A whole row can be read into a struct **at compile time**, into nested structs and arrays of any readable element type (`sql::query_rows`, `sql::query_row`, `sql::scan_row`).
-- A destination is matched to its type **exactly**. A `switch` on a typeid in C3 also matches the types that have the case's type as an `inline` member, so `TzDateTime` used to be read as the `DateTime` it inlines.
-- The text of timestamps and of PostgreSQL arrays is read by parsers that stay within bounds and refuse what is not a date, a time or an array (`sql::PARSE_ERROR`).
-- Two diagnostics tell whether a struct still mirrors its table: `sql::unread_columns` and `sql::repeated_fields`.
-- The tests run with a leak report (`c3c test -D MEMCHECK`), and include attacks: SQL injection through parameters, a zero byte in a parameter, reads outside of a result, hostile column texts.
+*(Originally forked from [louis77/sql_c3](https://github.com/louis77/sql_c3) under the MIT license and upgraded from C3 0.6 to C3 0.8.x with compile-time reflection, leak-checked test suites, and Lean 4 proofs.)*
 
+---
 
-## Supported databases
+## Download & Install
 
-| Database | Driver id | Needs | Status |
-|---|---|---|---|
-| PostgreSQL | `postgres` | `libpq` | Ported to c3c 0.8 and covered by the tests |
-| SQLite 3 | `sqlite` | `sqlite3` | Ported to c3c 0.8 and covered by the tests |
-| MySQL 8+ | `mysql` | `mysql-client` | Ported to c3c 0.8, **not tested against a server on this version** |
+### 1. System C Libraries
 
-## <a name="installing"></a>Installing
+Install the C client libraries for the database drivers you plan to use:
 
-You need the C3 compiler (`0.8.x`), the `.c3l` dependencies (`pq`, `sqlite3`, `json_c3`, `maybe_c3`), and the system C libraries of the drivers you enable:
-
-- **macOS (Homebrew)**: `brew install libpq sqlite` (plus `mysql-client` if using `with-mysql/`)
-- **Ubuntu / Debian**: `sudo apt install libpq-dev libsqlite3-dev` (plus `libmysqlclient-dev` if using `with-mysql/`)
+- **macOS (Homebrew)**: `brew install libpq sqlite` *(add `mysql-client` for MySQL)*
+- **Ubuntu / Debian**: `sudo apt install libpq-dev libsqlite3-dev` *(add `libmysqlclient-dev` for MySQL)*
 - **Fedora / RHEL**: `sudo dnf install postgresql-devel sqlite-devel`
+
+### 2. Option A — Add to your C3 project (prebuilt `.c3l` packages)
+
+In your application directory, fetch the vendor bindings (`pq`, `sqlite3`) and download [`sql_c3.c3l`](https://github.com/enriquesouza/sql_c3/releases/download/v0.3.0/sql_c3.c3l), [`json_c3.c3l`](https://github.com/enriquesouza/json_c3/releases/download/v0.1.0/json_c3.c3l), and [`maybe_c3.c3l`](https://github.com/enriquesouza/maybe_c3/releases/download/v0.1.0/maybe_c3.c3l) into `lib/`:
+
+```sh
+mkdir -p lib
+c3c vendor-fetch pq sqlite3
+curl -fSL https://github.com/enriquesouza/sql_c3/releases/download/v0.3.0/sql_c3.c3l -o lib/sql_c3.c3l
+curl -fSL https://github.com/enriquesouza/json_c3/releases/download/v0.1.0/json_c3.c3l -o lib/json_c3.c3l
+curl -fSL https://github.com/enriquesouza/maybe_c3/releases/download/v0.1.0/maybe_c3.c3l -o lib/maybe_c3.c3l
+```
+
+Register the dependencies in your `project.json`:
+
+```json
+{
+  "dependency-search-paths": [ "lib" ],
+  "dependencies": [ "sql_c3", "pq", "sqlite3", "json_c3", "maybe_c3" ],
+  "linker-search-paths": [
+    "/opt/homebrew/opt/libpq/lib",
+    "/opt/homebrew/opt/sqlite/lib"
+  ]
+}
+```
+
+> On macOS Intel use `/usr/local/opt/...`. On Linux, `libpq` and `libsqlite3` live in standard linker directories so `linker-search-paths` can usually be omitted.
+
+### 2. Option B — Build & test from source
 
 ```sh
 git clone https://github.com/enriquesouza/sql_c3
 cd sql_c3
 mkdir -p lib
 
-# 1. Fetch official vendor bindings into lib/
 c3c vendor-fetch pq sqlite3
+curl -fSL https://github.com/enriquesouza/json_c3/releases/download/v0.1.0/json_c3.c3l -o lib/json_c3.c3l
+curl -fSL https://github.com/enriquesouza/maybe_c3/releases/download/v0.1.0/maybe_c3.c3l -o lib/maybe_c3.c3l
 
-# 2. Build and copy json_c3.c3l and maybe_c3.c3l into lib/
-git clone https://github.com/enriquesouza/json_c3 ../json_c3
-(cd ../json_c3 && c3c build)
-cp ../json_c3/build/json_c3.c3l lib/
-
-git clone https://github.com/enriquesouza/maybe_c3 ../maybe_c3
-(cd ../maybe_c3 && c3c build)
-cp ../maybe_c3/build/maybe_c3.c3l lib/
-
-# Build sql_c3.c3l, the package that other projects use as a dependency
-c3c build
-
-# Run the tests. PostgreSQL tests use postgres://postgres@localhost/postgres by default.
-c3c test
-
-# Run the -O3 native benchmarks (self-contained using in-memory SQLite)
-c3c benchmark bench
-
-# Same tests, printing a report for every test that leaks memory
-c3c test -D MEMCHECK
+c3c build            # Outputs build/sql_c3.c3l
+c3c test             # PostgreSQL tests use postgres://postgres@localhost/postgres by default
+c3c test -D MEMCHECK # Report heap allocations / leaks per test
+c3c benchmark bench  # Run -O3 native benchmarks (self-contained using :memory: SQLite)
 ```
 
-`project.json` points `linker-search-paths` at `/opt/homebrew/opt/libpq/lib` and `/opt/homebrew/opt/sqlite/lib`, which is where Homebrew installs the C libraries on Apple Silicon macOS. On macOS Intel (`/usr/local/opt/...`) or Linux (standard system library directories), adjust or remove `linker-search-paths` in `project.json`.
-
-### Tests against another database
-
-The tests read the database to use from environment variables, and fall back to the defaults below:
+#### Test environment variables & driver feature flags
 
 | Variable | Default |
-|---|---|
+| --- | --- |
 | `SQL_C3_TEST_PG` | `postgres://postgres@localhost/postgres` |
-| `SQL_C3_TEST_SQLITE` | `sql_c3_test.sqlite`, a file in the working directory |
+| `SQL_C3_TEST_SQLITE` | `sql_c3_test.sqlite` |
 
-```sh
-SQL_C3_TEST_PG=postgres://postgres@db.example.com/mydb c3c test
-```
+- Leave out PostgreSQL or SQLite at compile time with `-D NO_PQ` or `-D NO_SQLITE`.
+- Enable MySQL 8+ by running `c3c vendor-fetch mysql8`, then `cd with-mysql && c3c test` (or pass `-D MYSQL` with `mysql8` in `dependencies`).
 
-The PostgreSQL tests create and drop a table named `sql_c3_test` in that database.
+---
 
-### MySQL
-
-The MySQL driver is not part of the default build. It needs the C library of the MySQL client, which is the one most likely to be missing, and a dependency on its binding makes the linker look for it.
-
-To compile and test with the three drivers, use the second project in `with-mysql/`:
-
-```sh
-c3c vendor-fetch mysql8        # in the root of the repository
-cd with-mysql && c3c test      # needs a MySQL server on mysql://root@localhost:3306/test
-```
-
-For your own project, enable the driver by adding the `mysql8` binding to the dependencies and the `MYSQL` feature to the build:
-
-```sh
-c3c build -D MYSQL
-```
-
-### Leaving a driver out
-
-`NO_PQ` and `NO_SQLITE` leave the PostgreSQL and the SQLite driver, and their tests, out of the compilation:
-
-```sh
-c3c build -D NO_PQ
-```
-
-## Usage
-
-This package contains the following modules:
-
-- `sql` The user-facing interface
-- `sql_pq` Driver implementation for PostgreSQL, on top of the `pq` binding
-- `sql_mysql` Driver implementation for MySQL 8, on top of the `mysql8` binding
-- `sql_sqlite` Driver implementation for SQLite 3, on top of the `sqlite3` binding
-
-The drivers register themselves with the `sql` module when the program starts, so a program only imports `sql`:
+## Quick Start
 
 ```c3
-import sql;
+module example;
 
-fn void? run()
+import sql;
+import std::collections::list;
+import std::io;
+
+struct Item
 {
-	// Open a connection
-	sql::Connection? opened = sql::open("postgres", "postgres://postgres@localhost/postgres");
-	if (catch err = opened) { return err~; }
-	sql::Connection conn = opened;
+	long id;
+	String name;
+	double price;
+	bool active;
+}
+
+fn void? run_demo()
+{
+	sql::Connection conn = sql::open("sqlite", ":memory:")!;
 	defer conn.close();
 
-	// Make a simple query
-	String cmd = "SELECT * FROM (VALUES(1, 'hello', null), (2, 'world', null)) AS t(a_num, a_string, a_null)";
+	conn.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL NOT NULL, active INTEGER NOT NULL)")!;
+	conn.exec("INSERT INTO items (id, name, price, active) VALUES (?, ?, ?, ?)", 1L, "Starter Kit", 49.90, 1)!;
 
-	Result? made = conn.query(cmd);
-	if (catch err = made) { return err~; }
-	Result res = made;
-	defer res.close(); // Don't forget to close the result
+	@pool()
+	{
+		// Read one row directly into a struct allocated inside tmem
+		Item found = sql::query_row_in{Item}(tmem, conn, "SELECT id, name, price, active FROM items WHERE id = ?", 1L)!;
+		io::printfn("Item #%d: %s ($%.2f)", found.id, found.name, found.price);
+	};
+}
+```
 
-	// Call next() to move to the next row. It must also be called for the first row.
+---
+
+## Implementation Examples
+
+### 1. Connection pool + nullable `Maybe{T}` fields (PostgreSQL)
+
+Use `sql::create_pool_with_wait` at startup, acquire connections per request, map nullable columns into `Maybe{T}` struct fields, and bind nullable parameters with `maybe_c3::bind_the_value`:
+
+```c3
+import maybe_c3;
+import sql;
+import std::collections::list;
+import std::collections::maybe;
+import std::time;
+
+struct AccountRow
+{
+	long id;
+	String email;
+	Maybe{String} display_name;
+	DateTime created_at;
+}
+
+fn void? fetch_recent_accounts(sql::Pool* pool, Allocator arena, String filter_email)
+{
+	sql::Connection conn = pool.acquire()!;
+	defer (void)pool.release(conn);
+
+	List{AccountRow} rows = sql::pool_query_rows_in{AccountRow}(
+		arena,
+		pool,
+		"SELECT id, email, display_name, created_at FROM accounts ORDER BY created_at DESC LIMIT $1",
+		20L
+	)!;
+
+	// Bind a Maybe{T} parameter cleanly as value or SQL NULL
+	Maybe{String} nickname = {};
+	maybe_c3::set_the_value(&nickname, "Starter");
+	conn.exec("UPDATE accounts SET display_name = $1 WHERE email = $2", maybe_c3::bind_the_value(&nickname), filter_email)!;
+	_ = rows;
+}
+```
+
+### 2. Transactions with explicit rollback on failure
+
+```c3
+fn void? transfer_inventory(sql::Connection conn, long from_id, long to_id, int qty)
+{
+	conn.tx_begin()!;
+	if (catch err = conn.exec("UPDATE stock SET qty = qty - ? WHERE id = ?", qty, from_id))
+	{
+		(void)conn.tx_rollback();
+		return err~;
+	}
+	if (catch err = conn.exec("UPDATE stock SET qty = qty + ? WHERE id = ?", qty, to_id))
+	{
+		(void)conn.tx_rollback();
+		return err~;
+	}
+	conn.tx_commit()!;
+}
+```
+
+### 3. Row-by-row streaming scan
+
+```c3
+fn void? stream_rows(sql::Connection conn)
+{
+	Result res = conn.query("SELECT 1 AS a_num, 'hello' AS a_string, NULL AS a_null")!;
+	defer res.close();
+
 	while (res.next())
 	{
-		int a_num;
-		String a_string;
-		int* a_null; // supports checking for NULL
-
-		// Scan each column into a variable.
-		if (catch err = res.scan(a_num, a_string, a_null)) { return err~; }
-
-		mem::free(a_string.ptr); // scanned strings are copies, see "Scanning results"
+		int num;
+		String text;
+		int* optional_num;
+		res.scan(&num, &text, &optional_num)!;
+		mem::free(text.ptr); // Manual `scan` strings are heap-copied; `_in` struct queries avoid manual free
 	}
-
-	// The loop ends the same way when the driver fails mid-result, with the
-	// rows read so far being only part of the answer. `finished` tells the
-	// two apart; call it once, before `close`. See "A result that ended by
-	// failing".
-	if (catch err = res.finished()) { return err~; }
+	res.finished()!;
 }
 ```
-
-See the [test](test) folder for further examples of how to use the `sql` module.
-
-## Using sql_c3 in another project
-
-Build `sql_c3.c3l` as shown in [Installing](#installing), then add it and the bindings of the drivers you use to the dependencies of your project:
-
-```json
-{
-  "dependency-search-paths": [ "path/to/sql_c3/build", "path/to/sql_c3/lib" ],
-  "dependencies": [ "sql_c3", "pq", "sqlite3" ]
-}
-```
-
-The bindings carry the C libraries they link to, so nothing else is needed, apart from telling the linker where those C libraries are installed.
 
 ## Connection Pool
 
@@ -885,6 +927,14 @@ Measured on Apple M3 Max (16 cores, macOS arm64), `c3c 0.8.6` (LLVM 23.1.2), `-O
 | `parse_pg_string_array_8` | 50,000 | 436 ns | 279 ns | ~2.29M ops/s |
 | `sqlite_mem_point_select` | 10,000 | 2.40 us | 1.58 us | ~416k ops/s |
 | `sqlite_mem_scan_50_rows` | 2,000 | 23.52 us | 4.20 us | ~42.5k queries/s (~2.13M rows/s) |
+
+## Formal Verification
+
+Calendar bounds, integer parsing, timestamp formatting/parsing, and PostgreSQL array tokenization/quoting are formally proven in Lean 4 (`v4.36.0`, core Lean only, `0 sorry` / `0 axiom`) with **233 public (318 total) theorems** and **5,553 conformance vectors** in [`proofs/`](./proofs/README.md):
+
+```sh
+cd proofs && lake build && lake exe gen_vectors
+```
 
 ## LICENSE
 
