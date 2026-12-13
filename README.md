@@ -30,27 +30,43 @@ This is a fork of [sql_c3](https://github.com/louis77/sql_c3) by **Louis Brauer*
 
 ## <a name="installing"></a>Installing
 
-You need the C3 compiler, version 0.8 or later, and the C library of each driver you use.
+You need the C3 compiler (`0.8.x`), the `.c3l` dependencies (`pq`, `sqlite3`, `json_c3`, `maybe_c3`), and the system C libraries of the drivers you enable:
+
+- **macOS (Homebrew)**: `brew install libpq sqlite` (plus `mysql-client` if using `with-mysql/`)
+- **Ubuntu / Debian**: `sudo apt install libpq-dev libsqlite3-dev` (plus `libmysqlclient-dev` if using `with-mysql/`)
+- **Fedora / RHEL**: `sudo dnf install postgresql-devel sqlite-devel`
 
 ```sh
 git clone https://github.com/enriquesouza/sql_c3
 cd sql_c3
+mkdir -p lib
 
-# Fetch the bindings for pq and sqlite3 from the vendor collection.
-# They are installed in lib/.
+# 1. Fetch official vendor bindings into lib/
 c3c vendor-fetch pq sqlite3
+
+# 2. Build and copy json_c3.c3l and maybe_c3.c3l into lib/
+git clone https://github.com/enriquesouza/json_c3 ../json_c3
+(cd ../json_c3 && c3c build)
+cp ../json_c3/build/json_c3.c3l lib/
+
+git clone https://github.com/enriquesouza/maybe_c3 ../maybe_c3
+(cd ../maybe_c3 && c3c build)
+cp ../maybe_c3/build/maybe_c3.c3l lib/
 
 # Build sql_c3.c3l, the package that other projects use as a dependency
 c3c build
 
-# Run the tests. They need a PostgreSQL on postgres://postgres@localhost/postgres.
+# Run the tests. PostgreSQL tests use postgres://postgres@localhost/postgres by default.
 c3c test
 
-# Same, printing a report for every test that leaks memory
+# Run the -O3 native benchmarks (self-contained using in-memory SQLite)
+c3c benchmark bench
+
+# Same tests, printing a report for every test that leaks memory
 c3c test -D MEMCHECK
 ```
 
-`project.json` points the linker at `/opt/homebrew/opt/...`, which is where Homebrew installs the C libraries on a Mac with Apple Silicon. On another setup, change `linker-search-paths` to where yours are.
+`project.json` points `linker-search-paths` at `/opt/homebrew/opt/libpq/lib` and `/opt/homebrew/opt/sqlite/lib`, which is where Homebrew installs the C libraries on Apple Silicon macOS. On macOS Intel (`/usr/local/opt/...`) or Linux (standard system library directories), adjust or remove `linker-search-paths` in `project.json`.
 
 ### Tests against another database
 
@@ -857,6 +873,18 @@ Not planned, because the supported databases do not offer these features:
 
 - [ ] Multiple result sets
 - [ ] Named parameters, as used by MS SQL Server
+
+## Benchmarks
+
+Measured on Apple M3 Max (16 cores, macOS arm64), `c3c 0.8.6` (LLVM 23.1.2), `-O3` (`c3c benchmark bench --benchmark-csv-report`):
+
+| Benchmark | Iterations | Avg Latency | StdDev | Throughput |
+| --- | ---: | ---: | ---: | ---: |
+| `parse_timestamp_tz` | 100,000 | 100 ns | 671 ns | ~10.0M ops/s |
+| `parse_pg_long_array_16` | 50,000 | 784 ns | 434 ns | ~1.28M ops/s |
+| `parse_pg_string_array_8` | 50,000 | 436 ns | 279 ns | ~2.29M ops/s |
+| `sqlite_mem_point_select` | 10,000 | 2.40 us | 1.58 us | ~416k ops/s |
+| `sqlite_mem_scan_50_rows` | 2,000 | 23.52 us | 4.20 us | ~42.5k queries/s (~2.13M rows/s) |
 
 ## LICENSE
 

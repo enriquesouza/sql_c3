@@ -586,6 +586,27 @@ fn sz mutated_text(ulong* state, String base, char[] buffer)
 	return len;
 }
 
+fn DateTime datetime_from_time_floor(Time instant) @local
+{
+	long total = (long)instant;
+	long rem = total % 1_000_000;
+	if (rem >= 0)
+	{
+		return datetime::from_time(instant);
+	}
+	if (total - rem >= long::min + 1_000_000)
+	{
+		DateTime value = datetime::from_time((Time)(total - rem - 1_000_000));
+		value.usec = (int)(1_000_000 + rem);
+		value.time = instant;
+		return value;
+	}
+	DateTime fallback = datetime::from_time((Time)(total - rem));
+	fallback.usec = (int)(1_000_000 + rem);
+	fallback.time = instant;
+	return fallback;
+}
+
 // Runs the timestamp parser and the array parsers on `text`. Answers how many
 // of them produced a value, which is released, and checks that whatever was
 // read is whole.
@@ -606,7 +627,7 @@ fn int try_parsers(String text)
 			assert(tz >= -12 * 3600 && tz <= 14 * 3600, "The parser read '%s' with an offset of %d seconds", text, tz);
 		}
 		// The instant gives the same calendar fields back.
-		DateTime back = datetime::from_time(t.time);
+		DateTime back = datetime_from_time_floor(t.time);
 		assert(back.year == t.year && back.month == t.month && back.day == t.day
 			&& back.hour == t.hour && back.min == t.min && back.sec == t.sec,
 			"The parser read '%s' as a date and time that does not round trip", text);
