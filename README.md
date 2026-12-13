@@ -49,7 +49,7 @@ In your application directory, fetch the vendor bindings (`pq`, `sqlite3`) and d
 
 ```sh
 mkdir -p lib
-c3c vendor-fetch pq sqlite3
+(cd lib && c3c vendor-fetch pq sqlite3)
 curl -fSL https://github.com/enriquesouza/sql_c3/releases/download/v0.3.0/sql_c3.c3l -o lib/sql_c3.c3l
 curl -fSL https://github.com/enriquesouza/json_c3/releases/download/v0.1.0/json_c3.c3l -o lib/json_c3.c3l
 curl -fSL https://github.com/enriquesouza/maybe_c3/releases/download/v0.1.0/maybe_c3.c3l -o lib/maybe_c3.c3l
@@ -77,7 +77,7 @@ git clone https://github.com/enriquesouza/sql_c3
 cd sql_c3
 mkdir -p lib
 
-c3c vendor-fetch pq sqlite3
+(cd lib && c3c vendor-fetch pq sqlite3)
 curl -fSL https://github.com/enriquesouza/json_c3/releases/download/v0.1.0/json_c3.c3l -o lib/json_c3.c3l
 curl -fSL https://github.com/enriquesouza/maybe_c3/releases/download/v0.1.0/maybe_c3.c3l -o lib/maybe_c3.c3l
 
@@ -95,7 +95,7 @@ c3c benchmark bench  # Run -O3 native benchmarks (self-contained using :memory: 
 | `SQL_C3_TEST_SQLITE` | `sql_c3_test.sqlite` |
 
 - Leave out PostgreSQL or SQLite at compile time with `-D NO_PQ` or `-D NO_SQLITE`.
-- Enable MySQL 8+ by running `c3c vendor-fetch mysql8`, then `cd with-mysql && c3c test` (or pass `-D MYSQL` with `mysql8` in `dependencies`).
+- Enable MySQL 8+ by running `(cd lib && c3c vendor-fetch mysql8)`, then `cd with-mysql && c3c test` (or pass `-D MYSQL` with `mysql8` in `dependencies`).
 
 ---
 
@@ -161,9 +161,9 @@ fn void? fetch_recent_accounts(sql::Pool* pool, Allocator arena, String filter_e
 	sql::Connection conn = pool.acquire()!;
 	defer (void)pool.release(conn);
 
-	List{AccountRow} rows = sql::pool_query_rows_in{AccountRow}(
+	List{AccountRow} rows = sql::query_rows_in{AccountRow}(
 		arena,
-		pool,
+		conn,
 		"SELECT id, email, display_name, created_at FROM accounts ORDER BY created_at DESC LIMIT $1",
 		20L
 	)!;
@@ -172,7 +172,7 @@ fn void? fetch_recent_accounts(sql::Pool* pool, Allocator arena, String filter_e
 	Maybe{String} nickname = {};
 	maybe_c3::set_the_value(&nickname, "Starter");
 	conn.exec("UPDATE accounts SET display_name = $1 WHERE email = $2", maybe_c3::bind_the_value(&nickname), filter_email)!;
-	_ = rows;
+	(void)rows;
 }
 ```
 
@@ -208,8 +208,8 @@ fn void? stream_rows(sql::Connection conn)
 	{
 		int num;
 		String text;
-		int* optional_num;
-		res.scan(&num, &text, &optional_num)!;
+		int* optional_num = null;
+		res.scan(num, text, optional_num)!;
 		mem::free(text.ptr); // Manual `scan` strings are heap-copied; `_in` struct queries avoid manual free
 	}
 	res.finished()!;
@@ -523,13 +523,16 @@ fn void? run(sql::Connection conn)
 	Result res = made;
 	defer res.close();
 
-	AccessKey ak;
-	if (catch err = res.@scan_struct(ak)) { return err~; }
+	if (res.next())
+	{
+		AccessKey ak;
+		if (catch err = res.@scan_struct(ak)) { return err~; }
 
-	// [... use ak ...]
+		// [... use ak ...]
 
-	// Release the strings that were scanned into ak
-	sql::@free_scanned(ak);
+		// Release the strings that were scanned into ak
+		sql::@free_scanned(ak);
+	}
 }
 ```
 
@@ -595,6 +598,7 @@ sql::Rows{Item}? made = sql::collect_rows{Item}(conn, `SELECT * FROM item WHERE 
 if (catch err = made)
 {
 	// A command that fails answers its fault here; nothing is kept.
+	return err~;
 }
 sql::Rows{Item} rows = made;
 foreach (&row : rows.items)
@@ -727,7 +731,7 @@ Both answer copies on the heap: release each name with `mem::free` on its `ptr`,
 You can use your own types as scanning destinations by implementing the `decode()` function of the `Scannable` interface. This makes it possible to scan times, arrays or JSON fields, for instance.
 
 ```c3
-struct MyScanner
+struct MyScanner (Scannable)
 {
 	int  int_value;
 	bool valid;
@@ -806,7 +810,7 @@ fn void? start()
 	// text, so it is always the same literal. The types are for a statement
 	// whose parameters leave a gap: the server cannot infer the type of an
 	// unused parameter.
-	if (catch err = sql_pq::register_prepared("visits_of", VISITS_OF, { pq::Oid.TEXTOID, pq::Oid.INT4OID }))
+	if (catch err = sql_pq::register_prepared("visits_of", VISITS_OF, { (int)pq::Oid.TEXTOID, (int)pq::Oid.INT4OID }))
 	{
 		return err~;
 	}
