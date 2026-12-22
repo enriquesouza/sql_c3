@@ -514,6 +514,13 @@ fn sz Pool.conns_available(&self)
 	@return? COMMAND_FAILED, PARAM_BINDING_FAILED : "The command failed, or a parameter could not be bound"
 	@return? POOL_EXHAUSTED, UNKNOWN_DRIVER, CONNECTION_FAILURE : "No connection could be taken, or none could be opened"
 *>
+fn void? pool_ping(Pool* pool)
+{
+	Connection conn = pool.acquire()!;
+	defer (void)pool.release(conn);
+	return conn.ping();
+}
+
 fn sz? pool_exec(Pool* pool, String command, args...)
 {
 	Connection conn = pool.acquire()!;

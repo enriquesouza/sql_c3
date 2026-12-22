@@ -404,6 +404,12 @@ fn sql::Result? FakeConnection.query(&self, String command, args...) @dynamic
 	return &self.result;
 }
 
+fn sql::Result? FakeConnection.query_in(&self, Allocator arena, String command, args...) @dynamic
+{
+	(void)arena;
+	return self.query(command, ...args);
+}
+
 fn sz? FakeConnection.exec(&self, String command, args...) @dynamic
 {
 	if (!self.open) return sql::CONNECTION_FAILURE~;

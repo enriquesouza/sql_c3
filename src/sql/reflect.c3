@@ -889,7 +889,7 @@ fn String[] repeated_fields() <Row>
 *>
 fn List{Row}? query_rows_in(Allocator allocator, sql::Connection conn, String command, args...) <Row>
 {
-	Result res = conn.query(command, ...args)!;
+	Result res = conn.query_in(allocator, command, ...args)!;
 	defer res.close();
 	return scan_result_in{Row}(allocator, res);
 }
@@ -990,7 +990,7 @@ fn List{Row}? query_rows(sql::Connection conn, String command, args...) <Row>
 *>
 fn Row? query_row_in(Allocator allocator, sql::Connection conn, String command, args...) <Row>
 {
-	Result res = conn.query(command, ...args)!;
+	Result res = conn.query_in(allocator, command, ...args)!;
 	defer res.close();
 
 	if (!res.next())

@@ -529,6 +529,12 @@ fn sql::Result? MysqlConnection.query(&self, String command, args...) @dynamic
 	return result;
 }
 
+fn sql::Result? MysqlConnection.query_in(&self, Allocator arena, String command, args...) @dynamic
+{
+	(void)arena;
+	return self.query(command, ...args);
+}
+
 fn sz? MysqlConnection.exec(&self, String command, args...) @dynamic
 {
 	MysqlStmt stmt = self.prepare_bind_and_execute(command, ...args)!;

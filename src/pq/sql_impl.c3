@@ -16,6 +16,7 @@ struct PostgresResult (sql::Result)
 	CInt current_row;
 	CInt row_count;
 	CInt col_count;
+	Allocator allocator;
 }
 
 struct PostgresConnection (sql::Connection)
@@ -26,6 +27,27 @@ struct PostgresConnection (sql::Connection)
 	bool _tx_in_progress;
 
 	PreparedMark[MAX_PREPARED_STATEMENTS] prepared_marks;
+}
+
+fn bool sql_allocator_is_the_heap(Allocator allocator)
+{
+	return allocator.ptr == mem.ptr;
+}
+
+fn void sql_free_if_the_heap(Allocator allocator, void* ptr)
+{
+	if (sql_allocator_is_the_heap(allocator))
+	{
+		alloc::free(allocator, ptr);
+	}
+}
+
+fn void sql_free_dstring_if_the_heap(DString* text, Allocator allocator)
+{
+	if (sql_allocator_is_the_heap(allocator))
+	{
+		text.free();
+	}
 }
 
 fn void Postgres.free(&self) @dynamic
@@ -176,8 +198,13 @@ fn PGresult? PostgresConnection.checked_result(&self, PGresult res)
 // their types.
 fn PGresult? PostgresConnection.run_params(&self, String command, ZString[] param_values)
 {
-	ZString command_copy = command.zstr_copy(mem);
-	defer mem::free(command_copy);
+	return self.run_params_in(mem, command, param_values);
+}
+
+fn PGresult? PostgresConnection.run_params_in(&self, Allocator arena, String command, ZString[] param_values)
+{
+	ZString command_copy = command.zstr_copy(arena);
+	defer sql_free_if_the_heap(arena, command_copy);
 	PGresult res = pq::exec_params(self.conn, command_copy, (CInt)param_values.len,
 		null, param_values.ptr, null, null, 0); // 0 = TEXT
 	return self.checked_result(res);
@@ -201,24 +228,27 @@ fn PGresult? PostgresConnection.run_params(&self, String command, ZString[] para
 // @return? COMMAND_FAILED : "The server rejected the command, or the connection is gone"
 fn PGresult? PostgresConnection.bind_parameters_and_exec(&self, String command, args...)
 {
+	return self.bind_parameters_and_exec_in(mem, command, ...args);
+}
+
+fn PGresult? PostgresConnection.bind_parameters_and_exec_in(&self, Allocator arena, String command, args...)
+{
 	if (sql_pq::argument_list_holds_a_native(...args))
 	{
-		return self.bind_native_and_exec(command, ...args);
+		return self.bind_native_and_exec_in(arena, command, ...args);
 	}
 
-	ZString[] param_values = mem::new_array(ZString, args.len);
+	ZString[] param_values = alloc::new_array(arena, ZString, args.len);
 
-	// The texts live until the command was run: libpq reads them there. The
-	// temporary allocator is main-thread only, so the copies use `mem`.
-	DString[] texts = mem::new_array(DString, args.len);
+	DString[] texts = alloc::new_array(arena, DString, args.len);
 	defer
 	{
 		foreach (&text : texts)
 		{
-			text.free();
+			sql_free_dstring_if_the_heap(text, arena);
 		}
-		mem::free(texts.ptr);
-		mem::free(param_values.ptr);
+		sql_free_if_the_heap(arena, texts.ptr);
+		sql_free_if_the_heap(arena, param_values.ptr);
 	}
 
 	foreach (idx, val : args)
@@ -228,7 +258,7 @@ fn PGresult? PostgresConnection.bind_parameters_and_exec(&self, String command, 
 		{
 			continue;
 		}
-		texts[idx].init(mem);
+		texts[idx].init(arena);
 		if (catch texts[idx].appendf("%s", value))
 		{
 			return sql::PARAM_BINDING_FAILED~;
@@ -248,16 +278,22 @@ fn PGresult? PostgresConnection.bind_parameters_and_exec(&self, String command, 
 	RegisteredStatement*? statement = find_registered(command);
 	if (catch statement)
 	{
-		return self.run_params(command, param_values);
+		return self.run_params_in(arena, command, param_values);
 	}
-	return self.run_prepared(statement, command, param_values);
+	return self.run_prepared_in(arena, statement, command, param_values);
 }
 
 fn sql::Result? PostgresConnection.query(&self, String command, args...) @dynamic
 {
-	PGresult result = self.bind_parameters_and_exec(command, ...args)!;
+	return self.query_in(mem, command, ...args);
+}
 
-	PostgresResult* res = mem::new(PostgresResult);
+fn sql::Result? PostgresConnection.query_in(&self, Allocator arena, String command, args...) @dynamic
+{
+	PGresult result = self.bind_parameters_and_exec_in(arena, command, ...args)!;
+
+	PostgresResult* res = alloc::new(arena, PostgresResult);
+	res.allocator = arena;
 	res.result = result;
 	res.row_count = pq::ntuples(result);
 	res.col_count = pq::nfields(result);
@@ -522,5 +558,5 @@ fn void? PostgresResult.scan(&self, dests...) @dynamic
 fn void PostgresResult.close(&self) @dynamic
 {
 	pq::clear(self.result);
-	mem::free(self);
+	sql_free_if_the_heap(self.allocator, self);
 }

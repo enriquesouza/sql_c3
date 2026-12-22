@@ -642,9 +642,8 @@ fn void test_the_pool_path_allocates_the_pool_and_little_else() @test
 					(long)pool.acquires, (long)(COUNTED_ROWS * 4));
 				assert(pool.releases == 0, "Nothing should be released from the pool one piece at a time, but %d pieces were", (long)pool.releases);
 
-				// The heap is asked for almost nothing: here for the result of
-				// the driver alone, which it closes itself.
-				assert(from_heap > 0 && from_heap < 50, "The read should take almost nothing from the heap, but took %d allocations", (long)from_heap);
+				// The result and its parameters belong to the request pool, not to the heap.
+				assert(from_heap == 0, "The request result should stay in the pool, but took %d allocations from the heap", (long)from_heap);
 				assert(heap.acquires - heap.releases < 50, "The pool and the read should hold fewer than 50 blocks of the heap, but hold %d",
 					(long)(heap.acquires - heap.releases));
 			};

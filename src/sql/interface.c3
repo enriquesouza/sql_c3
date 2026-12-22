@@ -31,6 +31,7 @@ interface Connection
 	fn void         close();
 	fn void?        ping();
 	fn Result?      query(String command, args...);
+	fn Result?      query_in(Allocator arena, String command, args...);
 	// Runs a command and answers how many rows it wrote. PostgreSQL answers
 	// the count of the command tag: INSERT, UPDATE, DELETE and MERGE count
 	// their rows with or without RETURNING, and every other command answers

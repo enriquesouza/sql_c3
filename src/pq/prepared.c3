@@ -251,12 +251,16 @@ enum PostgresSqlState : char (String code) @local
 fn bool PostgresConnection.ensure_prepared(&self, PreparedMark* mark,
                                            RegisteredStatement* statement, String command)
 {
+	return self.ensure_prepared_in(mem, mark, statement, command);
+}
+
+fn bool PostgresConnection.ensure_prepared_in(&self, Allocator arena, PreparedMark* mark,
+                                           RegisteredStatement* statement, String command)
+{
 	if (*mark != PreparedMark.NOT_PREPARED) return *mark == PreparedMark.PREPARED;
 
-	// A zero-ended copy for libpq: the temporary allocator is not used, so a
-	// command can be run from any thread.
-	ZString command_copy = command.zstr_copy(mem);
-	defer mem::free(command_copy);
+	ZString command_copy = command.zstr_copy(arena);
+	defer sql_free_if_the_heap(arena, command_copy);
 	PGresult res = pq::prepare(self.conn, statement.name, command_copy,
 	                           (CInt)statement.param_types.len, statement.param_types.ptr);
 	defer pq::clear(res);
@@ -300,12 +304,18 @@ fn bool PostgresConnection.ensure_prepared(&self, PreparedMark* mark,
 fn PGresult? PostgresConnection.run_prepared(&self, RegisteredStatement* statement, String command,
                                              ZString[] param_values)
 {
+	return self.run_prepared_in(mem, statement, command, param_values);
+}
+
+fn PGresult? PostgresConnection.run_prepared_in(&self, Allocator arena, RegisteredStatement* statement, String command,
+                                             ZString[] param_values)
+{
 	PreparedMark* mark = &self.prepared_marks[statement.index];
 
 	// Not prepared, or refused: the command runs like any other.
-	if (!self.ensure_prepared(mark, statement, command))
+	if (!self.ensure_prepared_in(arena, mark, statement, command))
 	{
-		return self.run_params(command, param_values);
+		return self.run_params_in(arena, command, param_values);
 	}
 
 	PGresult res = pq::exec_prepared(self.conn, statement.name, (CInt)param_values.len,
@@ -320,9 +330,9 @@ fn PGresult? PostgresConnection.run_prepared(&self, RegisteredStatement* stateme
 				case INVALID_SQL_STATEMENT_NAME:
 					pq::clear(res);
 					*mark = PreparedMark.NOT_PREPARED;
-					if (!self.ensure_prepared(mark, statement, command))
+					if (!self.ensure_prepared_in(arena, mark, statement, command))
 					{
-						return self.run_params(command, param_values);
+						return self.run_params_in(arena, command, param_values);
 					}
 					res = pq::exec_prepared(self.conn, statement.name, (CInt)param_values.len,
 						param_values.ptr, null, null, pq::ColumnFormatCode.TEXT.ordinal);

@@ -331,6 +331,12 @@ fn SqliteStmt? SqliteConnection.prepare_single(&self, String command)
 	return stmt;
 }
 
+fn sql::Result? SqliteConnection.query_in(&self, Allocator arena, String command, args...) @dynamic
+{
+	(void)arena;
+	return self.query(command, ...args);
+}
+
 fn sz? SqliteConnection.exec(&self, String command, args...) @dynamic
 {
 	// Without parameters the command goes through sqlite3_exec, which runs a

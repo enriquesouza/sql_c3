@@ -312,24 +312,32 @@ fn bool argument_list_holds_a_native(args...)
 // @return? sql::PARAM_BINDING_FAILED : "A text parameter holds a zero byte"
 fn PGresult? PostgresConnection.bind_native_and_exec(&self, String command, args...)
 {
+	return self.bind_native_and_exec_in(mem, command, ...args);
+}
+
+fn PGresult? PostgresConnection.bind_native_and_exec_in(&self, Allocator arena, String command, args...)
+{
 	sz argument_count = args.len;
-	NativeParam[] params = alloc::new_array(mem, NativeParam, argument_count);
+	NativeParam[] params = alloc::new_array(arena, NativeParam, argument_count);
 	defer
 	{
-		foreach (&param : params) param.bytes.free();
-		mem::free(params.ptr);
+		if (sql_allocator_is_the_heap(arena))
+		{
+			foreach (&param : params) param.bytes.free();
+		}
+		sql_free_if_the_heap(arena, params.ptr);
 	}
 
-	Oid[] types = alloc::new_array(mem, Oid, argument_count);
-	CInt[] lengths = alloc::new_array(mem, CInt, argument_count);
-	CInt[] formats = alloc::new_array(mem, CInt, argument_count);
-	ZString[] values = alloc::new_array(mem, ZString, argument_count);
+	Oid[] types = alloc::new_array(arena, Oid, argument_count);
+	CInt[] lengths = alloc::new_array(arena, CInt, argument_count);
+	CInt[] formats = alloc::new_array(arena, CInt, argument_count);
+	ZString[] values = alloc::new_array(arena, ZString, argument_count);
 	defer
 	{
-		mem::free(types.ptr);
-		mem::free(lengths.ptr);
-		mem::free(formats.ptr);
-		mem::free(values.ptr);
+		sql_free_if_the_heap(arena, types.ptr);
+		sql_free_if_the_heap(arena, lengths.ptr);
+		sql_free_if_the_heap(arena, formats.ptr);
+		sql_free_if_the_heap(arena, values.ptr);
 	}
 
 	foreach (index, argument : args)
@@ -344,17 +352,17 @@ fn PGresult? PostgresConnection.bind_native_and_exec(&self, String command, args
 		}
 		else if (is_native_type(value.type))
 		{
-			params[index] = encode_native(mem, value.type, value.ptr);
+			params[index] = encode_native(arena, value.type, value.ptr);
 			types[index] = params[index].oid;
-			formats[index] = pq::ColumnFormatCode.BINARY.ordinal;
+			formats[index] = params[index].format.ordinal;
 			lengths[index] = params[index].wire_length();
 			values[index] = (ZString)params[index].bytes.array_view().ptr;
 		}
 		else
 		{
 			DString text = {};
-			text.init(mem);
-			defer text.free();
+			text.init(arena);
+			defer sql_free_dstring_if_the_heap(&text, arena);
 			if (catch text.appendf("%s", value))
 			{
 				return sql::PARAM_BINDING_FAILED~;
@@ -363,16 +371,16 @@ fn PGresult? PostgresConnection.bind_native_and_exec(&self, String command, args
 			{
 				return sql::PARAM_BINDING_FAILED~;
 			}
-			params[index] = encode_text(mem, text.str_view());
-			types[index] = (Oid)0;
-			formats[index] = pq::ColumnFormatCode.TEXT.ordinal;
+			params[index] = encode_text(arena, text.str_view());
+			types[index] = params[index].oid;
+			formats[index] = params[index].format.ordinal;
 			lengths[index] = params[index].wire_length();
 			values[index] = (ZString)params[index].bytes.array_view().ptr;
 		}
 	}
 
-	ZString command_copy = command.zstr_copy(mem);
-	defer mem::free(command_copy);
+	ZString command_copy = command.zstr_copy(arena);
+	defer sql_free_if_the_heap(arena, command_copy);
 	PGresult res = pq::exec_params(self.conn, command_copy, (CInt)argument_count, types.ptr,
 	                               values.ptr, lengths.ptr, formats.ptr, 0);
 	return self.checked_result(res);
