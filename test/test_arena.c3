@@ -526,6 +526,61 @@ fn void test_rows_in_a_backed_arena() @test
 	};
 }
 
+fn void test_sqlite_write_and_read_in_a_pool() @test @feat(!NO_SQLITE)
+{
+	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))
+	{
+		sql::Connection? opened = sql::open("sqlite", ":memory:");
+		if (catch err = opened) { assert(false, "sql::open failed: %s", err); }
+		sql::Connection conn = opened;
+		defer conn.close();
+		if (catch err = conn.exec(`CREATE TABLE arena_owner (owner_id INTEGER, email TEXT, note TEXT)`))
+		{
+			assert(false, "creating the table failed: %s", err);
+		}
+		if (catch err = conn.exec(`INSERT INTO arena_owner VALUES (7, 'before@example.org', NULL)`))
+		{
+			assert(false, "inserting the first row failed: %s", err);
+		}
+
+		CountingAllocator heap;
+		heap.inner = mem;
+		mem::@scoped(&heap)
+		{
+			@a_pool(&heap, 256 * 1024)
+			{
+				CountingAllocator pool;
+				pool.inner = tmem;
+				allocators::current_temp = &pool;
+				defer allocators::current_temp = pool.inner;
+
+				sz heap_before = heap.acquires;
+				sz? written = conn.exec_in(tmem, `INSERT INTO arena_owner VALUES (?, ?, ?)`,
+					(long)8, "arena@example.org", "from the arena");
+				if (catch err = written) { assert(false, "exec_in failed: %s", err); }
+				sz affected = written;
+				assert(affected == 1, "exec_in should affect one row, got %d", affected);
+
+				List{Owner}? made = sql::query_rows_in{Owner}(tmem, conn,
+					`SELECT owner_id, email, note FROM arena_owner WHERE owner_id = ?`, (long)8);
+				if (catch err = made) { assert(false, "query_rows_in failed: %s", err); }
+				List{Owner} rows = made;
+				assert(rows.len() == 1, "query_rows_in should read one row, got %d", (long)rows.len());
+				Owner row = rows[0];
+				assert(row.owner_id == 8 && row.email == "arena@example.org", "The arena row has the wrong values");
+				assert(row.note != null && *row.note == "from the arena", "The parameter was not read back");
+				assert(rows.allocator.ptr == tmem.ptr, "The rows should belong to the supplied arena");
+				assert(pool.acquires > 0, "The write and read should allocate in the arena");
+				assert(pool.releases == 0, "Arena allocations should not be released individually");
+				assert(heap.acquires == heap_before, "The arena path took %d allocations from the heap",
+					(long)(heap.acquires - heap_before));
+			};
+			assert(heap.acquires == heap.releases, "The arena path left %d heap blocks allocated",
+				(long)(heap.acquires - heap.releases));
+		};
+	};
+}
+
 // ---------------------------------------------------------------------------
 // The allocations of each path
 // ---------------------------------------------------------------------------

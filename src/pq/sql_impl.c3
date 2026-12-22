@@ -304,7 +304,17 @@ fn sql::Result? PostgresConnection.query_in(&self, Allocator arena, String comma
 
 fn sz? PostgresConnection.exec(&self, String command, args...) @dynamic
 {
-	PGresult result = self.bind_parameters_and_exec(command, ...args)!;
+	return self.exec_in(mem, command, ...args);
+}
+
+fn sz? PostgresConnection.exec_in(&self, Allocator arena, String command, args...) @dynamic
+{
+	PGresult? executed = self.bind_parameters_and_exec_in(arena, command, ...args);
+	if (catch err = executed)
+	{
+		return err~;
+	}
+	PGresult result = executed;
 	defer pq::clear(result);
 
 	// The answer is the count of the command tag. A write — INSERT, UPDATE,

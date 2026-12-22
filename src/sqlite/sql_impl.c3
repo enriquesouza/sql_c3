@@ -109,6 +109,7 @@ struct SqliteResult (sql::Result)
 
 	// The connection of the statement, which `next` tells of a failure.
 	SqliteConnection* connection;
+	Allocator allocator;
 }
 
 struct SqliteConnection (sql::Connection)
@@ -118,6 +119,27 @@ struct SqliteConnection (sql::Connection)
 	// Always a string literal or empty, so there is nothing to free.
 	String _last_sqlstate;
 	bool _tx_in_progress;
+}
+
+fn bool sqlite_allocator_is_heap(Allocator allocator)
+{
+	return allocator.ptr == mem.ptr;
+}
+
+fn void sqlite_free_if_heap(Allocator allocator, void* ptr)
+{
+	if (sqlite_allocator_is_heap(allocator))
+	{
+		alloc::free(allocator, ptr);
+	}
+}
+
+fn void sqlite_free_dstring_if_heap(DString* text, Allocator allocator)
+{
+	if (sqlite_allocator_is_heap(allocator))
+	{
+		text.free();
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -208,6 +230,11 @@ fn void SqliteConnection.set_last_error(&self)
 
 fn void? SqliteConnection.bind_parameters(&self, SqliteStmt stmt, args...)
 {
+	return self.bind_parameters_in(mem, stmt, ...args);
+}
+
+fn void? SqliteConnection.bind_parameters_in(&self, Allocator arena, SqliteStmt stmt, args...)
+{
 	foreach (idx, val : args)
 	{
 		sqlite3::SqliteResult ret;
@@ -219,8 +246,8 @@ fn void? SqliteConnection.bind_parameters(&self, SqliteStmt stmt, args...)
 		else
 		{
 			DString text;
-			text.init(mem);
-			defer (void)text.free();
+			text.init(arena);
+			defer sqlite_free_dstring_if_heap(&text, arena);
 			if (catch text.appendf("%s", value)) return sql::PARAM_BINDING_FAILED~;
 			// The text reaches SQLite ended by a NUL: a zero byte inside it
 			// would cut it short, without anyone noticing.
@@ -246,8 +273,13 @@ fn void? SqliteConnection.bind_parameters(&self, SqliteStmt stmt, args...)
 // @return? COMMAND_FAILED : "SQLite could not compile the command"
 fn SqliteStmt? SqliteConnection.prepare(&self, String command)
 {
-	ZString command_copy = command.zstr_copy(mem);
-	defer mem::free(command_copy);
+	return self.prepare_in(mem, command);
+}
+
+fn SqliteStmt? SqliteConnection.prepare_in(&self, Allocator arena, String command)
+{
+	ZString command_copy = command.zstr_copy(arena);
+	defer sqlite_free_if_heap(arena, command_copy);
 	SqliteStmt stmt;
 	if (sqlite3::prepare_v2(self.conn, command_copy, -1, &stmt, null) != sqlite3::SqliteResult.OK)
 	{
@@ -259,20 +291,7 @@ fn SqliteStmt? SqliteConnection.prepare(&self, String command)
 
 fn sql::Result? SqliteConnection.query(&self, String command, args...) @dynamic
 {
-	SqliteStmt stmt = self.prepare(command)!;
-
-	if (catch err = self.bind_parameters(stmt, ...args))
-	{
-		sqlite3::finalize(stmt);
-		return err~;
-	}
-
-	SqliteResult* res = mem::new(SqliteResult);
-	res.stmt = stmt;
-	res.column_count = (sz)sqlite3::column_count(stmt);
-	res.connection = self;
-
-	return res;
+	return self.query_in(mem, command, ...args);
 }
 
 // Keeps a message of the driver itself, for a command it refused that SQLite
@@ -300,8 +319,13 @@ fn void SqliteConnection.set_driver_error(&self, String message)
 *>
 fn SqliteStmt? SqliteConnection.prepare_single(&self, String command)
 {
-	ZString command_copy = command.zstr_copy(mem);
-	defer mem::free(command_copy);
+	return self.prepare_single_in(mem, command);
+}
+
+fn SqliteStmt? SqliteConnection.prepare_single_in(&self, Allocator arena, String command)
+{
+	ZString command_copy = command.zstr_copy(arena);
+	defer sqlite_free_if_heap(arena, command_copy);
 	SqliteStmt stmt;
 	ZString tail;
 	if (sqlite3::prepare_v2(self.conn, command_copy, -1, &stmt, &tail) != sqlite3::SqliteResult.OK)
@@ -333,19 +357,42 @@ fn SqliteStmt? SqliteConnection.prepare_single(&self, String command)
 
 fn sql::Result? SqliteConnection.query_in(&self, Allocator arena, String command, args...) @dynamic
 {
-	(void)arena;
-	return self.query(command, ...args);
+	SqliteStmt? prepared = self.prepare_in(arena, command);
+	if (catch err = prepared)
+	{
+		return err~;
+	}
+	SqliteStmt stmt = prepared;
+
+	if (catch err = self.bind_parameters_in(arena, stmt, ...args))
+	{
+		sqlite3::finalize(stmt);
+		return err~;
+	}
+
+	SqliteResult* res = alloc::new(arena, SqliteResult);
+	res.allocator = arena;
+	res.stmt = stmt;
+	res.column_count = (sz)sqlite3::column_count(stmt);
+	res.connection = self;
+
+	return res;
 }
 
 fn sz? SqliteConnection.exec(&self, String command, args...) @dynamic
+{
+	return self.exec_in(mem, command, ...args);
+}
+
+fn sz? SqliteConnection.exec_in(&self, Allocator arena, String command, args...) @dynamic
 {
 	// Without parameters the command goes through sqlite3_exec, which runs a
 	// script of several statements.
 	if (args.len == 0)
 	{
 		bool returned_rows = false;
-		ZString command_copy = command.zstr_copy(mem);
-		defer mem::free(command_copy);
+		ZString command_copy = command.zstr_copy(arena);
+		defer sqlite_free_if_heap(arena, command_copy);
 		if (sqlite3::exec(self.conn, command_copy, &note_rows, &returned_rows, null) != sqlite3::SqliteResult.OK)
 		{
 			self.set_last_error();
@@ -357,10 +404,18 @@ fn sz? SqliteConnection.exec(&self, String command, args...) @dynamic
 	}
 
 	// With parameters the command is one statement: several would not all run.
-	SqliteStmt stmt = self.prepare_single(command)!;
+	SqliteStmt? prepared = self.prepare_single_in(arena, command);
+	if (catch err = prepared)
+	{
+		return err~;
+	}
+	SqliteStmt stmt = prepared;
 	defer sqlite3::finalize(stmt);
 
-	self.bind_parameters(stmt, ...args)!;
+	if (catch err = self.bind_parameters_in(arena, stmt, ...args))
+	{
+		return err~;
+	}
 	sqlite3::SqliteResult status = sqlite3::step(stmt);
 	// A command that returns rows affects none: `query` is for those.
 	if (status == sqlite3::SqliteResult.ROW) return 0;
@@ -559,5 +614,5 @@ fn sql::AnswerSize? SqliteResult.answer_size(&self) @dynamic
 fn void SqliteResult.close(&self) @dynamic
 {
 	sqlite3::finalize(self.stmt);
-	mem::free(self);
+	sqlite_free_if_heap(self.allocator, self);
 }

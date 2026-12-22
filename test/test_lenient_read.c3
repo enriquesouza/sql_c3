@@ -338,6 +338,39 @@ fn void test_pool_doors_give_back_before_they_answer() @test
 	};
 }
 
+fn void test_pool_exec_in_uses_the_request_arena() @test
+{
+	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))
+	{
+		sql::Pool*? made_pool = make_parity_pool();
+		if (catch err = made_pool)
+		{
+			assert(false, "making the pool failed: %s", err);
+		}
+		sql::Pool* pool = made_pool;
+
+		@pool()
+		{
+			sz? written = sql::pool_exec_in(tmem, pool,
+				`INSERT INTO sql_c3_parity VALUES ($1)`, (long)4);
+			if (catch err = written) { assert(false, "pool_exec_in failed: %s", err); }
+			sz affected = written;
+			assert(affected == 1, "pool_exec_in should affect one row, got %d", affected);
+			assert(pool.conns_inuse.len() == 0, "pool_exec_in should give the connection back");
+
+			sz? selected = sql::pool_exec_in(tmem, pool,
+				`SELECT x FROM sql_c3_parity WHERE x = $1`, (long)4);
+			if (catch err = selected) { assert(false, "pool_exec_in SELECT failed: %s", err); }
+			sz ignored = selected;
+			assert(ignored == 0, "A SELECT should affect zero rows, got %d", ignored);
+			assert(pool.conns_inuse.len() == 0, "pool_exec_in should give the connection back after a SELECT");
+		};
+
+		if (catch err = pool.free()) { assert(false, "freeing the pool failed: %s", err); }
+		drop_parity_table();
+	};
+}
+
 fn void test_with_connection_gives_back_on_the_return() @test
 {
 	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))

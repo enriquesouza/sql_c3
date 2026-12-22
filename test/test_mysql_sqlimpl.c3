@@ -246,6 +246,48 @@ fn void test_mysql_transaction_rollback() @test
 	};
 }
 
+fn void test_mysql_exec_and_query_in() @test
+{
+	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))
+	{
+		sql::Connection? opened = sql::open("mysql", connection_string());
+		if (catch err = opened) { assert(false, "sql::open failed: %s", err); }
+		sql::Connection conn = opened;
+		defer conn.close();
+
+		if (catch err = conn.exec(`DROP TABLE IF EXISTS sql_c3_test_arena`))
+		{
+			assert(false, "dropping the table failed: %s", err);
+		}
+		if (catch err = conn.exec(`CREATE TABLE sql_c3_test_arena (x INT)`))
+		{
+			assert(false, "creating the table failed: %s", err);
+		}
+
+		@pool()
+		{
+			sz? affected = conn.exec_in(tmem, `INSERT INTO sql_c3_test_arena VALUES (?)`, 7);
+			if (catch err = affected) { assert(false, "exec_in failed: %s", err); }
+			sz rows = affected;
+			assert(rows == 1, "exec_in should affect one row, got %d", rows);
+
+			Result? made = conn.query_in(tmem, `SELECT x FROM sql_c3_test_arena WHERE x = ?`, 7);
+			if (catch err = made) { assert(false, "query_in failed: %s", err); }
+			Result res = made;
+			defer res.close();
+			assert(res.next(), "query_in should return the inserted row");
+			int x;
+			if (catch err = res.scan(x)) { assert(false, "scanning failed: %s", err); }
+			assert(x == 7, "query_in returned %d instead of 7", x);
+		};
+
+		if (catch err = conn.exec(`DROP TABLE IF EXISTS sql_c3_test_arena`))
+		{
+			assert(false, "cleaning up the table failed: %s", err);
+		}
+	};
+}
+
 fn void test_mysql_double_transaction() @test
 {
 	mem::@report_heap_allocs_in_scope($feat(MEMCHECK))

@@ -523,9 +523,19 @@ fn void? pool_ping(Pool* pool)
 
 fn sz? pool_exec(Pool* pool, String command, args...)
 {
-	Connection conn = pool.acquire()!;
+	return pool_exec_in(mem, pool, command, ...args);
+}
+
+fn sz? pool_exec_in(Allocator arena, Pool* pool, String command, args...)
+{
+	Connection? opened = pool.acquire();
+	if (catch err = opened)
+	{
+		return err~;
+	}
+	Connection conn = opened;
 	defer (void)pool.release(conn);
-	return conn.exec(command, ...args);
+	return conn.exec_in(arena, command, ...args);
 }
 
 <*

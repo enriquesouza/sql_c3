@@ -39,6 +39,7 @@ interface Connection
 	// returns rows, a write with RETURNING among them: read rows with
 	// `query`.
 	fn sz?         exec(String command, args...);
+	fn sz?         exec_in(Allocator arena, String command, args...);
 
 	// The error message of the last failed command on this connection.
 	fn String       last_error();

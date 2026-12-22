@@ -28,6 +28,7 @@ struct MysqlResult (sql::Result)
 	bool failed;
 	MysqlConnection* connection;
 	DString value;
+	Allocator allocator;
 }
 
 const CInt MYSQL_DATA_TRUNCATED = 101;
@@ -45,6 +46,27 @@ struct MysqlParams
 	MysqlBind[] binds;
 	ZString[] texts;
 	bool[] nulls;
+}
+
+fn bool mysql_allocator_is_heap(Allocator allocator)
+{
+	return allocator.ptr == mem.ptr;
+}
+
+fn void mysql_free_if_heap(Allocator allocator, void* ptr)
+{
+	if (mysql_allocator_is_heap(allocator))
+	{
+		alloc::free(allocator, ptr);
+	}
+}
+
+fn void mysql_free_dstring_if_heap(DString* text, Allocator allocator)
+{
+	if (mysql_allocator_is_heap(allocator))
+	{
+		text.free();
+	}
 }
 
 fn void MysqlDriver.free(&self) @dynamic
@@ -349,17 +371,21 @@ fn void MysqlConnection.set_last_stmt_error(&self, MysqlStmt stmt)
 
 // Binds `args` to the parameters of the statement, all of them as text.
 //
-// Nothing here uses the temp allocator, which is main-thread only: the text
-// of a parameter is built and kept with `mem`.
+// The legacy wrapper uses `mem`; the `_in` form uses its caller's allocator.
 //
 // @return? PARAM_BINDING_FAILED : "A parameter is a text with a zero byte in it"
 // @return? UNSUPPORTED_BIND_TYPE : "The server rejected a parameter"
 fn MysqlParams? bind_parameters(MysqlStmt stmt, args...)
 {
-	MysqlBind[] binds = mem::new_array(MysqlBind, args.len);
-	ZString[] texts = mem::new_array(ZString, args.len);
-	bool[] nulls = mem::new_array(bool, args.len);
-	defer catch free_parameters(binds, texts, nulls);
+	return bind_parameters_in(mem, stmt, ...args);
+}
+
+fn MysqlParams? bind_parameters_in(Allocator arena, MysqlStmt stmt, args...)
+{
+	MysqlBind[] binds = alloc::new_array(arena, MysqlBind, args.len);
+	ZString[] texts = alloc::new_array(arena, ZString, args.len);
+	bool[] nulls = alloc::new_array(bool, args.len);
+	defer catch free_parameters_in(arena, binds, texts, nulls);
 
 	foreach (idx, val : args)
 	{
@@ -373,8 +399,8 @@ fn MysqlParams? bind_parameters(MysqlStmt stmt, args...)
 		else
 		{
 			DString text;
-			text.init(mem);
-			defer text.free();
+			text.init(arena);
+			defer mysql_free_dstring_if_heap(&text, arena);
 
 			if (catch err = text.appendf("%s", value))
 			{
@@ -386,7 +412,7 @@ fn MysqlParams? bind_parameters(MysqlStmt stmt, args...)
 				return sql::PARAM_BINDING_FAILED~;
 			}
 
-			texts[idx] = text.copy_zstr(mem);
+			texts[idx] = text.copy_zstr(arena);
 			bind.buffer_type = mysql8::FieldType.STRING;
 			bind.buffer = texts[idx];
 			bind.buffer_length = (CULong)texts[idx].str_view().len;
@@ -402,22 +428,32 @@ fn MysqlParams? bind_parameters(MysqlStmt stmt, args...)
 	return { .binds = binds, .texts = texts, .nulls = nulls };
 }
 
-fn void free_parameters(MysqlBind[] binds, ZString[] texts, bool[] nulls)
+fn void free_parameters_in(Allocator arena, MysqlBind[] binds, ZString[] texts, bool[] nulls)
 {
 	foreach (text : texts)
 	{
-		mem::free(text);
+		mysql_free_if_heap(arena, text);
 	}
-	mem::free(texts.ptr);
-	mem::free(nulls.ptr);
-	mem::free(binds.ptr);
+	mysql_free_if_heap(arena, texts.ptr);
+	mysql_free_if_heap(arena, nulls.ptr);
+	mysql_free_if_heap(arena, binds.ptr);
+}
+
+fn void free_parameters(MysqlBind[] binds, ZString[] texts, bool[] nulls)
+{
+	free_parameters_in(mem, binds, texts, nulls);
 }
 
 fn void release_statement(MysqlStmt stmt, MysqlRes metadata, Maybe{MysqlParams} params = {})
 {
+	release_statement_in(mem, stmt, metadata, params);
+}
+
+fn void release_statement_in(Allocator arena, MysqlStmt stmt, MysqlRes metadata, Maybe{MysqlParams} params = {})
+{
 	if (try p = params.get())
 	{
-		free_parameters(p.binds, p.texts, p.nulls);
+		free_parameters_in(arena, p.binds, p.texts, p.nulls);
 	}
 	mysql8::stmt_free_result(stmt);
 	if (metadata != null)
@@ -441,17 +477,19 @@ fn void release_statement(MysqlStmt stmt, MysqlRes metadata, Maybe{MysqlParams} 
 // @return? UNSUPPORTED_BIND_TYPE : "The server rejected a parameter"
 fn MysqlStmt? MysqlConnection.prepare_bind_and_execute(&self, String command, args...)
 {
+	return self.prepare_bind_and_execute_in(mem, command, ...args);
+}
+
+fn MysqlStmt? MysqlConnection.prepare_bind_and_execute_in(&self, Allocator arena, String command, args...)
+{
 	MysqlStmt stmt = mysql8::stmt_init(self.conn);
 	if (stmt == null)
 	{
 		return sql::PREPARE_FAILED~;
 	}
 
-	// Zero-ended, since the client library takes a C string. The copy lives
-	// until the statement was prepared: the temporary allocator is main-thread
-	// only, so it is made with `mem`.
-	ZString command_copy = command.zstr_copy(mem);
-	defer mem::free(command_copy);
+	ZString command_copy = command.zstr_copy(arena);
+	defer mysql_free_if_heap(arena, command_copy);
 	if (mysql8::stmt_prepare(stmt, command_copy, (CULong)command.len) != 0)
 	{
 		self.set_last_stmt_error(stmt);
@@ -459,69 +497,72 @@ fn MysqlStmt? MysqlConnection.prepare_bind_and_execute(&self, String command, ar
 		return sql::PREPARE_FAILED~;
 	}
 
-	MysqlParams? bound = bind_parameters(stmt, ...args);
+	MysqlParams? bound = bind_parameters_in(arena, stmt, ...args);
 	if (catch err = bound)
 	{
 		mysql8::stmt_close(stmt);
 		return err~;
 	}
+	MysqlParams params = bound;
 
 	if (mysql8::stmt_execute(stmt) != 0)
 	{
 		self.set_last_stmt_error(stmt);
-		free_parameters(bound.binds, bound.texts, bound.nulls);
+		free_parameters_in(arena, params.binds, params.texts, params.nulls);
 		mysql8::stmt_close(stmt);
 		return sql::COMMAND_FAILED~;
 	}
-	free_parameters(bound.binds, bound.texts, bound.nulls);
+	free_parameters_in(arena, params.binds, params.texts, params.nulls);
 
 	return stmt;
 }
 
 fn sql::Result? MysqlConnection.query(&self, String command, args...) @dynamic
 {
-	MysqlStmt stmt = self.prepare_bind_and_execute(command, ...args)!;
+	return self.query_in(mem, command, ...args);
+}
 
-	// Every way out below releases the command, except the successful one.
+fn sql::Result? MysqlConnection.query_in(&self, Allocator arena, String command, args...) @dynamic
+{
+	MysqlStmt? prepared = self.prepare_bind_and_execute_in(arena, command, ...args);
+	if (catch err = prepared)
+	{
+		return err~;
+	}
+	MysqlStmt stmt = prepared;
+
 	MysqlRes metadata = null;
+	MysqlResult* result = null;
 	bool keep = false;
 	defer
 	{
 		if (!keep)
 		{
-			release_statement(stmt, metadata);
+			release_statement_in(arena, stmt, metadata);
+			mysql_free_if_heap(arena, result);
 		}
 	};
 
-	MysqlResult* result = mem::new(MysqlResult);
+	result = alloc::new(arena, MysqlResult);
+	result.allocator = arena;
 	result.stmt = stmt;
 	result.num_fields = mysql8::stmt_field_count(stmt);
 	result.metadata = mysql8::stmt_result_metadata(stmt);
 	metadata = result.metadata;
 	result.connection = self;
 
-	// Bind to empty buffers. This is required to tell MySQL that the columns
-	// will be fetched one at a time, with `stmt_fetch_column`.
-	MysqlBind[] empty_bind = mem::new_array(MysqlBind, (sz)result.num_fields);
+	MysqlBind[] empty_bind = alloc::new_array(arena, MysqlBind, (sz)result.num_fields);
 	bool bound = mysql8::stmt_bind_result(stmt, empty_bind.ptr);
-	mem::free(empty_bind.ptr);
-	// Zero for success, again: a true here is the failure.
+	mysql_free_if_heap(arena, empty_bind.ptr);
 	if (bound)
 	{
 		self.set_last_stmt_error(stmt);
-		mem::free(result);
 		return sql::PARAM_BINDING_FAILED~;
 	}
 
-	// The whole result is brought to the client at once, as the other drivers
-	// do theirs. The rows are then read from the client library, and not from
-	// the server: a result that is still open holds nothing on the connection,
-	// and the connection takes the next command while it is being read. A
-	// command that returns no columns has no result to store.
 	if (result.num_fields > 0 && mysql8::stmt_store_result(stmt) != 0)
 	{
 		self.set_last_stmt_error(stmt);
-		mem::free(result);
 		return sql::COMMAND_FAILED~;
 	}
 
@@ -529,16 +570,20 @@ fn sql::Result? MysqlConnection.query(&self, String command, args...) @dynamic
 	return result;
 }
 
-fn sql::Result? MysqlConnection.query_in(&self, Allocator arena, String command, args...) @dynamic
-{
-	(void)arena;
-	return self.query(command, ...args);
-}
-
 fn sz? MysqlConnection.exec(&self, String command, args...) @dynamic
 {
-	MysqlStmt stmt = self.prepare_bind_and_execute(command, ...args)!;
-	defer release_statement(stmt, null);
+	return self.exec_in(mem, command, ...args);
+}
+
+fn sz? MysqlConnection.exec_in(&self, Allocator arena, String command, args...) @dynamic
+{
+	MysqlStmt? prepared = self.prepare_bind_and_execute_in(arena, command, ...args);
+	if (catch err = prepared)
+	{
+		return err~;
+	}
+	MysqlStmt stmt = prepared;
+	defer release_statement_in(arena, stmt, null);
 
 	CULong rows = mysql8::stmt_affected_rows(stmt);
 	// libmysqlclient answers (CULong)-1 for a command that affects no rows.
@@ -683,9 +728,8 @@ fn void? MysqlResult.finished(&self) @dynamic
 	Fetches the column `fieldnum` of the current row into `self.value`.
 
 	The size of the column is not known upfront, so it is fetched in chunks.
-	The value is kept from one column to the next: its buffer is reused, and
-	lives on the heap — not on the temporary allocator, which a thread other
-	than the main one does not have.
+	The value is kept from one column to the next: its buffer is reused and
+	lives in the allocator of the result.
 
 	@return "The fetched text, or EMPTY when the column is NULL"
 	@return? sql::ILLEGAL_COLUMN_ACCESS : "The result has no such column"
@@ -700,7 +744,7 @@ fn Maybe{String}? MysqlResult.fetch_text(&self, sz fieldnum)
 
 	if (!self.value)
 	{
-		self.value.init(mem);
+		self.value.init(self.allocator);
 	}
 	else
 	{
@@ -787,7 +831,10 @@ fn void? MysqlResult.scan(&self, dests...) @dynamic
 
 fn void MysqlResult.close(&self) @dynamic
 {
-	release_statement(self.stmt, self.metadata);
-	self.value.free();
-	mem::free(self);
+	release_statement_in(self.allocator, self.stmt, self.metadata);
+	if (mysql_allocator_is_heap(self.allocator))
+	{
+		self.value.free();
+	}
+	mysql_free_if_heap(self.allocator, self);
 }

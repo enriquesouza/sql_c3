@@ -225,6 +225,7 @@ struct FakeConnection (sql::Connection)
 	bool open;
 	bool tx;
 	FakeResult result;
+	Allocator last_arena;
 	sz closes;
 }
 
@@ -393,6 +394,12 @@ fn void? FakeConnection.ping(&self) @dynamic
 
 fn sql::Result? FakeConnection.query(&self, String command, args...) @dynamic
 {
+	return self.query_in(mem, command, ...args);
+}
+
+fn sql::Result? FakeConnection.query_in(&self, Allocator arena, String command, args...) @dynamic
+{
+	self.last_arena = arena;
 	if (!self.open)
 	{
 		fake.mu.lock();
@@ -404,14 +411,14 @@ fn sql::Result? FakeConnection.query(&self, String command, args...) @dynamic
 	return &self.result;
 }
 
-fn sql::Result? FakeConnection.query_in(&self, Allocator arena, String command, args...) @dynamic
-{
-	(void)arena;
-	return self.query(command, ...args);
-}
-
 fn sz? FakeConnection.exec(&self, String command, args...) @dynamic
 {
+	return self.exec_in(mem, command, ...args);
+}
+
+fn sz? FakeConnection.exec_in(&self, Allocator arena, String command, args...) @dynamic
+{
+	self.last_arena = arena;
 	if (!self.open) return sql::CONNECTION_FAILURE~;
 	return 0;
 }
@@ -593,6 +600,28 @@ fn String marked_connection_string(char[] buffer)
 {
 	String url = connection_string();
 	return string::bformat(buffer, "%s%sapplication_name=%s", url, url.contains("?") ? "&" : "?", MARK);
+}
+
+fn void test_pool_exec_in_forwards_the_arena() @test
+{
+	use_fake_driver();
+	sql::Pool*? made = sql::create_pool(FAKE_DRIVER, "", 1, IDLE_TIMEOUT);
+	if (catch err = made) { assert(false, "creating the fake pool failed: %s", err); }
+	sql::Pool* pool = made;
+
+	@pool()
+	{
+		sz? affected = sql::pool_exec_in(tmem, pool, "");
+		if (catch err = affected) { assert(false, "pool_exec_in failed: %s", err); }
+		sz rows = affected;
+		assert(rows == 0, "The fake exec should affect zero rows, got %d", rows);
+		assert(fake.last_opened != null, "The fake pool should have opened a connection");
+		assert(fake.last_opened.last_arena.ptr == tmem.ptr,
+			"pool_exec_in should forward the allocator to the connection");
+		assert(pool.conns_inuse.len() == 0, "pool_exec_in should give the connection back");
+	};
+
+	if (catch err = pool.free()) { assert(false, "freeing the fake pool failed: %s", err); }
 }
 
 fn void test_pool_threads_share_connections() @test
